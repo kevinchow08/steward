@@ -5,7 +5,8 @@
   "status：draft = 起草者猜的标注，待项目主人确认；confirmed = 项目主人确认过。",
   "split：tune = 调参集，平时实验看它；holdout = 留出集，只在决定是否合入时跑，防止只对调参集有效。",
   "范围：只评测文档检索。图片和 apk 暂不做，不进 relevant；同一查询下出现的图片放 acceptable。",
-  "Claude 对话导出的 JSON（Data_from_Claude_Suspended/）：很多精确文件是从它提炼出来的，所以已有更精确的文件时放 acceptable；只有它能回答时才放 relevant。"
+  "Claude 对话导出的 JSON（Data_from_Claude_Suspended/）：很多精确文件是从它提炼出来的。只要内容相关就可以进候选：已有更精确的文件时放 acceptable（应排在精确文件后面）；只有它能回答时放 relevant。",
+  "scanned：扫描件，答案只在没有文字层的 PDF 正文里，用来衡量接入 OCR 前后的变化。"
  ],
  "cases": [
   {
@@ -207,6 +208,79 @@
    "note": "pdf 提取不出文字，只能靠文件名"
   },
   {
+   "id": "K19",
+   "query": "演示前端内存泄漏的那个网页",
+   "type": "known_item",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/个人技术文档输出/memory-leak-demo.html"
+   ],
+   "acceptable": [],
+   "note": "按内容描述找文件，文件名是英文"
+  },
+  {
+   "id": "K20",
+   "query": "RMA 项目各模块要几天的估算",
+   "type": "known_item",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/个人技术文档输出/rma工期评估.md"
+   ],
+   "acceptable": [
+    "Documents/doc/个人技术文档输出/RMA项目工程化方案.md",
+    "Documents/doc/个人技术文档输出/RMASystem 项目编码规范说明.md"
+   ],
+   "note": ""
+  },
+  {
+   "id": "K21",
+   "query": "跑步教练 App 第一阶段的规格文档",
+   "type": "known_item",
+   "split": "holdout",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/个人技术文档输出/PaceCoach_Phase1_完整规格.md"
+   ],
+   "acceptable": [
+    "Documents/doc/对话List/docker部分的实践.md",
+    "Documents/doc/Data_from_Claude_Suspended/projects/019e5cdb-f2e4-77c5-996f-a1e22a911896.json",
+    "Documents/doc/Data_from_Claude_Suspended/conversations.json",
+    "Documents/doc/Data_from_Claude_Suspended/memories.json"
+   ],
+   "note": "文件名里是英文 PaceCoach"
+  },
+  {
+   "id": "K22",
+   "query": "后端要学到什么程度的清单",
+   "type": "known_item",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/个人技术文档输出/后端技能地图_90%覆盖.md"
+   ],
+   "acceptable": [],
+   "note": ""
+  },
+  {
+   "id": "K23",
+   "query": "RMA 多包项目的 Lerna 配置说明",
+   "type": "known_item",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/个人技术文档输出/RMA项目工程化方案.md"
+   ],
+   "acceptable": [
+    "Documents/doc/个人技术文档输出/RMASystem 项目编码规范说明.md",
+    "Documents/doc/Data_from_Claude_Suspended/projects/0196f6a6-7335-75e5-8f6e-b1877e6e5a63.json",
+    "Documents/doc/Data_from_Claude_Suspended/projects/18f11d18-4fb8-470e-bda9-d364cf61db72.json",
+    "Documents/doc/Data_from_Claude_Suspended/conversations.json"
+   ],
+   "note": ""
+  },
+  {
    "id": "D01",
    "query": "个人所得税纳税记录",
    "type": "doc_type",
@@ -398,6 +472,36 @@
    ],
    "acceptable": [],
    "note": "待确认：四季度发票/ 是不是 2024 年 Q4（文件名里有 2024 的日期）,是的"
+  },
+  {
+   "id": "D11",
+   "query": "前端面试题",
+   "type": "doc_type",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/next_document/79-面试篇 7亩 五千字的面试技巧分享.md",
+    "Documents/doc/next_document/80-面试篇 7亩  常见面试题及解析（1）.md",
+    "Documents/doc/next_document/81-面试篇 7亩  常见面试题及解析（2）.md",
+    "Documents/doc/应届生前端面试.md",
+    "Documents/doc/简历/应届生前端面试.pdf"
+   ],
+   "acceptable": [],
+   "note": ""
+  },
+  {
+   "id": "D12",
+   "query": "项目编码规范",
+   "type": "doc_type",
+   "split": "holdout",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/个人技术文档输出/RMASystem 项目编码规范说明.md"
+   ],
+   "acceptable": [
+    "Documents/doc/个人技术文档输出/RMA项目工程化方案.md"
+   ],
+   "note": ""
   },
   {
    "id": "T01",
@@ -641,6 +745,61 @@
    "note": ""
   },
   {
+   "id": "T15",
+   "query": "Next.js 表单校验",
+   "type": "topic",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/next_document/63-实战篇 7亩 Zod 与数据校验.md",
+    "Documents/doc/next_document/65-实战篇 7亩 React Hook From 与表单处理.md"
+   ],
+   "acceptable": [
+    "Documents/doc/next_document/69-实战篇 7亩 t3-app 实战 7亩 创建清单.md",
+    "Documents/doc/next_document/70-实战篇 7亩 t3-app 实战 7亩 创建任务.md",
+    "Documents/doc/next_document/40-实战篇 7亩 React Notes 7亩 笔记编辑界面.md",
+    "Documents/doc/next_document/16-数据获取篇 7亩 Server Actions（上）.md",
+    "Documents/doc/next_document/17-数据获取篇 7亩 Server Actions（下）.md"
+   ],
+   "note": ""
+  },
+  {
+   "id": "T16",
+   "query": "乳酸阈值训练",
+   "type": "topic",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/对话List/与Gemini的关于LT2的训练讨论.txt"
+   ],
+   "acceptable": [
+    "Documents/doc/对话List/日常训练沟通.txt",
+    "Documents/doc/对话List/与Gemini关于状态回归与深度分析.txt",
+    "Documents/doc/对话List/12.28比赛失利.txt",
+    "Documents/doc/对话List/12.28半马比赛准备与预测.txt",
+    "Documents/doc/对话List/冬季跑步小腿酸痛解决方案 .txt"
+   ],
+   "note": "标题写的是 LT2，查询用中文说法"
+  },
+  {
+   "id": "T18",
+   "query": "Next.js 国际化",
+   "type": "topic",
+   "split": "holdout",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/next_document/28-路由篇 7亩 国际化.md",
+    "Documents/doc/next_document/42-实战篇 7亩 React Notes 7亩 国际化.md",
+    "Documents/doc/next_document/55-实战篇 7亩 博客 7亩 i18n.md",
+    "Documents/doc/next_document/61-实战篇 7亩 Crowdin 与本地化.md"
+   ],
+   "acceptable": [
+    "Documents/doc/next_document/58-实战篇 7亩 最佳实践总览.md",
+    "Documents/doc/next_document/33-API 篇 7亩 next.config.js（上）.md"
+   ],
+   "note": ""
+  },
+  {
    "id": "N01",
    "query": "半马比赛失利之后的复盘",
    "type": "nl_question",
@@ -815,6 +974,184 @@
    "note": ""
   },
   {
+   "id": "N13",
+   "query": "App 已经上线了，不发新版本怎么修复 bug",
+   "type": "nl_question",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/241-ReactNative新架构实战课/04-ReactNative 基础设施建设篇/23丨热更新：如何搭建一个热更新平台？.html"
+   ],
+   "acceptable": [
+    "Documents/doc/241-ReactNative新架构实战课/04-ReactNative 基础设施建设篇/24丨拆包：Metro拆包的工作原理是什么？.html"
+   ],
+   "note": "换个说法：原文叫热更新"
+  },
+  {
+   "id": "N14",
+   "query": "线上 App 崩溃了怎么收集错误信息",
+   "type": "nl_question",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/241-ReactNative新架构实战课/03-ReactNative 社区生态篇/20丨Sentry：线上错误与性能监控怎么处理？.html"
+   ],
+   "acceptable": [
+    "Documents/doc/241-ReactNative新架构实战课/02-ReactNative核心基础篇/10丨Debug：解决BUG思路有哪些？.html"
+   ],
+   "note": "原文叫 Sentry、错误监控"
+  },
+  {
+   "id": "N15",
+   "query": "RN 打出来的 JS 包太大，能不能分成几个加载",
+   "type": "nl_question",
+   "split": "holdout",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/241-ReactNative新架构实战课/04-ReactNative 基础设施建设篇/24丨拆包：Metro拆包的工作原理是什么？.html"
+   ],
+   "acceptable": [
+    "Documents/doc/241-ReactNative新架构实战课/04-ReactNative 基础设施建设篇/25丨性能优化：如何设计一个合适的性能优化方案？.html",
+    "Documents/doc/241-ReactNative新架构实战课/04-ReactNative 基础设施建设篇/26丨客户端优化：如何把性能提升到极致？.html"
+   ],
+   "note": "原文叫拆包"
+  },
+  {
+   "id": "N16",
+   "query": "动画在低端安卓机上卡顿怎么办",
+   "type": "nl_question",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/241-ReactNative新架构实战课/03-ReactNative 社区生态篇/14丨Reanimated：如何让动画变得更流畅？.html"
+   ],
+   "acceptable": [
+    "Documents/doc/241-ReactNative新架构实战课/04-ReactNative 基础设施建设篇/25丨性能优化：如何设计一个合适的性能优化方案？.html",
+    "Documents/doc/241-ReactNative新架构实战课/04-ReactNative 基础设施建设篇/26丨客户端优化：如何把性能提升到极致？.html",
+    "Documents/doc/241-ReactNative新架构实战课/03-ReactNative 社区生态篇/15丨Gesture（上）：如何实现一个拖拽动效？.html"
+   ],
+   "note": ""
+  },
+  {
+   "id": "N17",
+   "query": "提交表单后想让界面先显示成功，不等服务器返回",
+   "type": "nl_question",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/next_document/17-数据获取篇 7亩 Server Actions（下）.md"
+   ],
+   "acceptable": [
+    "Documents/doc/next_document/16-数据获取篇 7亩 Server Actions（上）.md",
+    "Documents/doc/next_document/63-实战篇 7亩 Zod 与数据校验.md"
+   ],
+   "note": "原文叫乐观更新、useOptimistic"
+  },
+  {
+   "id": "N18",
+   "query": "怎么在已有的原生 App 里加入 RN 页面",
+   "type": "nl_question",
+   "split": "holdout",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/241-ReactNative新架构实战课/04-ReactNative 基础设施建设篇/21丨混合应用：如何从零开始集成ReactNative？.html"
+   ],
+   "acceptable": [],
+   "note": "原文叫混合应用"
+  },
+  {
+   "id": "N19",
+   "query": "大模型推理时内存不够，怎么把 MoE 专家权重挪出去",
+   "type": "nl_question",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/个人技术文档输出/Ember × iSA 工作原理 · 初步理解.md",
+    "Documents/doc/个人技术文档输出/llama.cpp 本地推理实践.md"
+   ],
+   "acceptable": [
+    "Documents/doc/个人技术文档输出/Transformer推理机制_口述版.md",
+    "Documents/doc/Data_from_Claude_Suspended/projects/019ebaa4-e853-7577-a3fc-4da24022a78f.json",
+    "Documents/doc/Data_from_Claude_Suspended/conversations.json",
+    "Documents/doc/Data_from_Claude_Suspended/memories.json"
+   ],
+   "note": ""
+  },
+  {
+   "id": "N20",
+   "query": "手机 App 怎么和硬件设备配对连接",
+   "type": "nl_question",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/个人技术文档输出/设备连接.md"
+   ],
+   "acceptable": [
+    "Documents/doc/Data_from_Claude_Suspended/projects/019e5cdb-f2e4-77c5-996f-a1e22a911896.json",
+    "Documents/doc/Data_from_Claude_Suspended/conversations.json"
+   ],
+   "note": ""
+  },
+  {
+   "id": "N21",
+   "query": "30 岁转做跨端开发还来得及吗",
+   "type": "nl_question",
+   "split": "holdout",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/个人技术文档输出/职业鼓励.md",
+    "Documents/doc/个人技术文档输出/技术发展建议.md"
+   ],
+   "acceptable": [
+    "Documents/doc/个人技术文档输出/技术栈发展对比.md",
+    "Documents/doc/对话List/与GPT关于2026年个人职业规划的讨论.txt"
+   ],
+   "note": ""
+  },
+  {
+   "id": "N22",
+   "query": "想做一个接入 AI 的全栈练手项目，有什么点子",
+   "type": "nl_question",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/对话List/AI移动端应用头脑风暴.txt"
+   ],
+   "acceptable": [
+    "Documents/doc/个人技术文档输出/后端技能地图_90%覆盖.md"
+   ],
+   "note": ""
+  },
+  {
+   "id": "N23",
+   "query": "用 AI 做 PPT 的工作流",
+   "type": "nl_question",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/对话List/AI PPT 高效协作方案 (macOS:Python 链路).pdf"
+   ],
+   "acceptable": [
+    "Documents/doc/Nest 通关秘籍/106. 如何用代码动态生成 PPT.md"
+   ],
+   "note": ""
+  },
+  {
+   "id": "N24",
+   "query": "现在的生活状态挺满意，怎么继续挑战自己",
+   "type": "nl_question",
+   "split": "holdout",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/对话List/与GPT关于心态挑战与成长.txt"
+   ],
+   "acceptable": [
+    "Documents/doc/对话List/与Gemini关于2026年个人计划的探讨.txt",
+    "Documents/doc/对话List/与GPT关于2026年个人职业规划的讨论.txt"
+   ],
+   "note": ""
+  },
+  {
    "id": "C01",
    "query": "how to build a high performance infinite list in react native",
    "type": "cross_lingual",
@@ -891,6 +1228,70 @@
     "Documents/doc/next_document/54-实战篇 7亩 博客 7亩 深色模式（Dark Mode）.md"
    ],
    "acceptable": [],
+   "note": ""
+  },
+  {
+   "id": "C06",
+   "query": "how to ship a hotfix to a react native app without an app store release",
+   "type": "cross_lingual",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/241-ReactNative新架构实战课/04-ReactNative 基础设施建设篇/23丨热更新：如何搭建一个热更新平台？.html"
+   ],
+   "acceptable": [
+    "Documents/doc/241-ReactNative新架构实战课/04-ReactNative 基础设施建设篇/24丨拆包：Metro拆包的工作原理是什么？.html"
+   ],
+   "note": ""
+  },
+  {
+   "id": "C07",
+   "query": "crash reporting and error monitoring for mobile apps",
+   "type": "cross_lingual",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/241-ReactNative新架构实战课/03-ReactNative 社区生态篇/20丨Sentry：线上错误与性能监控怎么处理？.html"
+   ],
+   "acceptable": [
+    "Documents/doc/241-ReactNative新架构实战课/02-ReactNative核心基础篇/10丨Debug：解决BUG思路有哪些？.html"
+   ],
+   "note": ""
+  },
+  {
+   "id": "C08",
+   "query": "user authentication in Next.js",
+   "type": "cross_lingual",
+   "split": "holdout",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/next_document/44-实战篇 7亩 React Notes 7亩 next-auth.md",
+    "Documents/doc/next_document/60-实战篇 7亩 Clerk 与登录注册.md",
+    "Documents/doc/next_document/68-实战篇 7亩 t3-app 实战 7亩 身份认证与主题切换.md"
+   ],
+   "acceptable": [
+    "Documents/doc/next_document/58-实战篇 7亩 最佳实践总览.md",
+    "Documents/doc/next_document/67-实战篇 7亩 create-t3-app 与项目初始化.md"
+   ],
+   "note": ""
+  },
+  {
+   "id": "C09",
+   "query": "data cleaning requirements",
+   "type": "cross_lingual",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/对话List/与GPT关于数据清洗的初步沟通.txt",
+    "Documents/doc/对话List/与Gemini关于数据清洗需求.txt"
+   ],
+   "acceptable": [
+    "Documents/doc/Data_from_Claude_Suspended/projects/019d6bdb-644c-7073-84e7-6c389308d52d.json",
+    "Documents/doc/Data_from_Claude_Suspended/projects/019e5cdb-f2e4-77c5-996f-a1e22a911896.json",
+    "Documents/doc/Data_from_Claude_Suspended/conversations.json",
+    "Documents/doc/对话List/与Claude关于distyclean的对话1.txt",
+    "Documents/doc/对话List/数据模型初步实践的对话.txt"
+   ],
    "note": ""
   },
   {
@@ -999,6 +1400,151 @@
    "note": ""
   },
   {
+   "id": "E08",
+   "query": "TurboModule",
+   "type": "exact_term",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/241-ReactNative新架构实战课/04-ReactNative 基础设施建设篇/22丨自定义组件：如何满足业务的个性化需求？.html"
+   ],
+   "acceptable": [
+    "Documents/doc/241-ReactNative新架构实战课/04-ReactNative 基础设施建设篇/21丨混合应用：如何从零开始集成ReactNative？.html",
+    "Documents/doc/241-ReactNative新架构实战课/04-ReactNative 基础设施建设篇/26丨客户端优化：如何把性能提升到极致？.html",
+    "Documents/doc/241-ReactNative新架构实战课/05-阶段总结/"
+   ],
+   "note": ""
+  },
+  {
+   "id": "E09",
+   "query": "useOptimistic",
+   "type": "exact_term",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/next_document/17-数据获取篇 7亩 Server Actions（下）.md"
+   ],
+   "acceptable": [
+    "Documents/doc/next_document/63-实战篇 7亩 Zod 与数据校验.md"
+   ],
+   "note": ""
+  },
+  {
+   "id": "E10",
+   "query": "CodePush",
+   "type": "exact_term",
+   "split": "holdout",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/241-ReactNative新架构实战课/04-ReactNative 基础设施建设篇/24丨拆包：Metro拆包的工作原理是什么？.html"
+   ],
+   "acceptable": [
+    "Documents/doc/241-ReactNative新架构实战课/01-开篇词/",
+    "Documents/doc/Data_from_Claude_Suspended/projects/0196f6a6-7335-75e5-8f6e-b1877e6e5a63.json",
+    "Documents/doc/241-ReactNative新架构实战课/04-ReactNative 基础设施建设篇/23丨热更新：如何搭建一个热更新平台？.html"
+   ],
+   "note": ""
+  },
+  {
+   "id": "E11",
+   "query": "Clerk",
+   "type": "exact_term",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/next_document/60-实战篇 7亩 Clerk 与登录注册.md",
+    "Documents/doc/next_document/68-实战篇 7亩 t3-app 实战 7亩 身份认证与主题切换.md"
+   ],
+   "acceptable": [
+    "Documents/doc/next_document/58-实战篇 7亩 最佳实践总览.md",
+    "Documents/doc/next_document/69-实战篇 7亩 t3-app 实战 7亩 创建清单.md",
+    "Documents/doc/next_document/70-实战篇 7亩 t3-app 实战 7亩 创建任务.md",
+    "Documents/doc/next_document/44-实战篇 7亩 React Notes 7亩 next-auth.md",
+    "Documents/doc/next_document/67-实战篇 7亩 create-t3-app 与项目初始化.md"
+   ],
+   "note": ""
+  },
+  {
+   "id": "E12",
+   "query": "DistyClean",
+   "type": "exact_term",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/对话List/与Claude关于distyclean的对话1.txt",
+    "Documents/doc/对话List/数据模型初步实践的对话.txt"
+   ],
+   "acceptable": [
+    "Documents/doc/Data_from_Claude_Suspended/projects/019e5cdb-f2e4-77c5-996f-a1e22a911896.json",
+    "Documents/doc/Data_from_Claude_Suspended/projects/019d6bdb-644c-7073-84e7-6c389308d52d.json",
+    "Documents/doc/Data_from_Claude_Suspended/conversations.json",
+    "Documents/doc/对话List/部门解散后的职业抉择2.txt",
+    "Documents/doc/对话List/部门解散后的职业抉择3.txt",
+    "Documents/doc/对话List/与Claude关于部署基础认知的对话.txt"
+   ],
+   "note": ""
+  },
+  {
+   "id": "S01",
+   "query": "常住人口登记卡",
+   "type": "scanned",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/日本签证材料/户主.pdf"
+   ],
+   "acceptable": [
+    "Documents/doc/日本签证材料/首页.pdf",
+    "Documents/doc/日本签证材料/本人页.pdf"
+   ],
+   "note": "扫描件，正文只有 OCR 才能读到（OCR 验证确认户主.pdf 里有这几个字）"
+  },
+  {
+   "id": "S02",
+   "query": "居民户口簿",
+   "type": "scanned",
+   "split": "holdout",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/日本签证材料/首页.pdf"
+   ],
+   "acceptable": [
+    "Documents/doc/日本签证材料/户主.pdf",
+    "Documents/doc/日本签证材料/本人页.pdf"
+   ],
+   "note": "扫描件，OCR 验证确认首页.pdf 里有这几个字"
+  },
+  {
+   "id": "S03",
+   "query": "公民身份号码",
+   "type": "scanned",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/日本签证材料/身份证正反面.pdf",
+    "Documents/doc/周凯文_住房补贴相关/身份证正反面.pdf"
+   ],
+   "acceptable": [
+    "Documents/doc/符娴的日本签证材料/身份证.jpg"
+   ],
+   "note": "扫描件，OCR 验证确认身份证里有这几个字"
+  },
+  {
+   "id": "S04",
+   "query": "Agent 核心架构与工程落地",
+   "type": "scanned",
+   "split": "holdout",
+   "status": "confirmed",
+   "relevant": [
+    "Documents/doc/个人技术文档输出/Architecting_AI_Agents.pdf"
+   ],
+   "acceptable": [
+    "Documents/doc/个人技术文档输出/AI Agent 通识分享.md",
+    "Documents/doc/个人技术文档输出/AI coding分享稿件.md"
+   ],
+   "note": "扫描版 PDF，OCR 验证确认有这句话；两份 md 是同主题的文字版"
+  },
+  {
    "id": "X01",
    "query": "露营装备推荐",
    "type": "negative",
@@ -1077,6 +1623,56 @@
    "relevant": [],
    "acceptable": [],
    "note": "近领域负例：语料里有发票、个税清单，但没有银行流水"
+  },
+  {
+   "id": "X09",
+   "query": "公积金提取流程",
+   "type": "negative",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [],
+   "acceptable": [],
+   "note": "近领域负例：有住房补贴材料，但没有公积金"
+  },
+  {
+   "id": "X10",
+   "query": "Flutter 状态管理方案对比",
+   "type": "negative",
+   "split": "holdout",
+   "status": "confirmed",
+   "relevant": [],
+   "acceptable": [],
+   "note": "近领域负例：RN 课程提到过 Flutter，也有 Redux，但没有 Flutter 状态管理"
+  },
+  {
+   "id": "X11",
+   "query": "微信小程序开发入门",
+   "type": "negative",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [],
+   "acceptable": [],
+   "note": "近领域负例：只在跨端文章里顺带提到小程序"
+  },
+  {
+   "id": "X12",
+   "query": "2023 年的餐饮发票",
+   "type": "negative",
+   "split": "holdout",
+   "status": "confirmed",
+   "relevant": [],
+   "acceptable": [],
+   "note": "近领域负例：发票只有 2024 年及以后"
+  },
+  {
+   "id": "X13",
+   "query": "房屋装修报价单",
+   "type": "negative",
+   "split": "tune",
+   "status": "confirmed",
+   "relevant": [],
+   "acceptable": [],
+   "note": "近领域负例：有房屋租赁合同，没有装修报价"
   }
  ]
 }
