@@ -61,7 +61,7 @@ MAX_CHUNKS_PER_DOCUMENT = 500
 STORED_TEXT_SAMPLE_THRESHOLD = 3_000_000
 
 
-def build_index(target_dir, embedder, db_path=DEFAULT_DB_PATH, force=False):
+def build_index(target_dir, embedder, db_path=DEFAULT_DB_PATH, force=False, reextract_suffixes=()):
     """为一个目录建立本地 document 内容索引，支持增量（内容没变的文件跳过重新
     处理）和多目录/多盘共享同一个数据库（见 document_index.py 的 DEFAULT_DB_PATH
     注释）。
@@ -75,7 +75,15 @@ def build_index(target_dir, embedder, db_path=DEFAULT_DB_PATH, force=False):
     变了（比如这次新加的 chunks_fts 关键词索引，是靠 save_document_content()
     才会写入的，老数据在增量判断下会一直跳过、永远补不上这个新索引），就需要
     这个开关强制全部重新走一遍，不能指望增量判断自己发现"逻辑变了"。
+
+    reextract_suffixes：只对这些后缀的文件忽略增量判断，比如 {".pdf"}。
+    跟 force 是同一件事，范围更小：PDF 接入按页 OCR 之后，已经入库的 PDF
+    内容没变、会一直被跳过，需要补做一次；但没必要为此把上千份别的文档
+    也重新向量化一遍。重新提取之后 extractions.created_at 会更新，下次跑
+    tag 时这些文档会被增量判断识别出来，自动重新打标签。
     """
+
+    reextract_suffixes = {s.lower() if s.startswith(".") else f".{s.lower()}" for s in reextract_suffixes}
 
     # 必须 .resolve()，不能只 .expanduser()——upsert_document() 存文件路径时用的
     # 是 .resolve()（会穿透软链接），如果这里不一致，幽灵清理那步拿去做路径前缀
@@ -165,7 +173,8 @@ def build_index(target_dir, embedder, db_path=DEFAULT_DB_PATH, force=False):
                 continue
 
             cached = up_to_date.get(resolved_path)
-            if cached is not None and cached == (file_stat.st_size, file_stat.st_mtime_ns):
+            must_reextract = Path(file_path).suffix.lower() in reextract_suffixes
+            if not must_reextract and cached is not None and cached == (file_stat.st_size, file_stat.st_mtime_ns):
                 stats["skipped_unchanged_files"] += 1
                 monitor.sample()
                 continue

@@ -13,3 +13,4 @@ xlrd
 olefile
 send2trash
 modelscope
+pyobjc-framework-Vision; sys_platform == "darwin"

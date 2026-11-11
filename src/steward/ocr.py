@@ -69,6 +69,21 @@ def _load_vision():
 def _recognize(vision, handler):
     """用一个已经装好图片的 handler 跑识别，返回按行拼好的文字。"""
 
+    return "\n".join(text for text, _middle, _left in _recognize_lines(vision, handler))
+
+
+def _recognize_lines(vision, handler):
+    """跑识别，返回每一行的 (文字, 垂直中线, 左边缘)。
+
+    位置是 0-1 之间的比例，从图片左上角算起。按页合并时要靠它把 OCR 补的行
+    插回页面上对应的位置。
+
+    为什么给中线而不是上边缘：合并时要判断"这行字在文字层某个段落的上面还是下面"。
+    跟段落在同一行的字（比如"开票日期："后面的日期），上边缘和段落的上边缘几乎
+    相等，Vision 的框又带一点边距，用上边缘比，差零点几个点就会排到标签前面去。
+    中线一定在同一行段落的上边缘下方，比较结果是稳定的。
+    """
+
     request = vision.VNRecognizeTextRequest.alloc().init()
     # accurate 比 fast 慢一些；对比测试用的就是 accurate，fast 没有测过。
     request.setRecognitionLevel_(vision.VNRequestTextRecognitionLevelAccurate)
@@ -87,9 +102,14 @@ def _recognize(vision, handler):
     for observation in request.results() or []:
         # 每一行可能有多个候选结果，取第一个（可信度最高）。
         candidates = observation.topCandidates_(1)
-        if candidates:
-            lines.append(str(candidates[0].string()))
-    return "\n".join(lines)
+        if not candidates:
+            continue
+        # boundingBox 是 0-1 的比例，但原点在图片**左下角**（苹果的坐标习惯），
+        # y 往上增大。换成从上往下算：中线 = 1 - (y + 高度 / 2)。
+        box = observation.boundingBox()
+        middle = 1.0 - (box.origin.y + box.size.height / 2)
+        lines.append((str(candidates[0].string()), middle, box.origin.x))
+    return lines
 
 
 def ocr_image(image_path):
@@ -108,6 +128,43 @@ def ocr_image(image_path):
         return _recognize(vision, handler)
 
 
+def ocr_pdf_page(page, dpi=DEFAULT_PDF_DPI):
+    """识别 PDF 里的一页，返回文字。page 是 pymupdf 已经打开的页面对象。"""
+
+    return "\n".join(text for text, _middle, _left in ocr_pdf_page_lines(page, dpi=dpi))
+
+
+def ocr_pdf_page_lines(page, dpi=DEFAULT_PDF_DPI):
+    """识别 PDF 里的一页，返回每一行的 (文字, 垂直中线, 左边缘)。
+
+    位置已经换算成 PDF 页面坐标（单位是点，从页面左上角算起），跟 pymupdf
+    读文字层时给出的坐标是同一套，可以直接比较谁在上、谁在下。
+
+    给 extractors.py 按页合并用的：它已经打开了 PDF、读过每页的文字层，
+    只需要对要补 OCR 的那几页调用，不用整份重新打开。
+    """
+
+    import pymupdf
+
+    objc, vision, nsdata, _ = _load_vision()
+    # 图片只放在内存里，不写临时文件。这些页面可能是证件扫描件，
+    # 不落盘就不用操心清理，也避免进程崩溃后残留在磁盘上。
+    png_bytes = page.get_pixmap(dpi=dpi).tobytes("png")
+    with objc.autorelease_pool():
+        data = nsdata.dataWithBytes_length_(png_bytes, len(png_bytes))
+        handler = vision.VNImageRequestHandler.alloc().initWithData_options_(data, {})
+        lines = _recognize_lines(vision, handler)
+    # PyMuPDF 默认会缓存解码过的内容，长 PDF 会越涨越高。
+    # 实测 121 页的文件：不清理时涨到约 700MB，每页清一次稳定在约 300MB。
+    pymupdf.TOOLS.store_shrink(100)
+
+    # 渲染出来的图片正好覆盖整个页面，比例乘以页面宽高就是页面坐标。
+    # 页面设置了旋转（横放的扫描件）时，两套坐标可能对不上，补进来的行位置
+    # 会不准，但内容不会丢——位置只影响顺序。
+    width, height = page.rect.width, page.rect.height
+    return [(text, middle * height, left * width) for text, middle, left in lines]
+
+
 def ocr_pdf(pdf_path, dpi=DEFAULT_PDF_DPI, max_pages=None):
     """把 PDF 的每一页渲染成图片再识别，返回全部文字。
 
@@ -118,7 +175,7 @@ def ocr_pdf(pdf_path, dpi=DEFAULT_PDF_DPI, max_pages=None):
     # pymupdf 已经是项目依赖（extractors.py 在用），这里不算新增。
     import pymupdf
 
-    objc, vision, nsdata, _ = _load_vision()
+    _load_vision()  # 提前检查环境，不能用 OCR 时在打开文件之前就报错
     path = Path(pdf_path).expanduser()
     if not path.is_file():
         raise OcrFailedError("PDF 文件不存在")
@@ -134,18 +191,7 @@ def ocr_pdf(pdf_path, dpi=DEFAULT_PDF_DPI, max_pages=None):
         for index, page in enumerate(document):
             if max_pages is not None and index >= max_pages:
                 break
-            # 图片只放在内存里，不写临时文件。这些页面可能是证件扫描件，
-            # 不落盘就不用操心清理，也避免进程崩溃后残留在磁盘上。
-            png_bytes = page.get_pixmap(dpi=dpi).tobytes("png")
-            with objc.autorelease_pool():
-                data = nsdata.dataWithBytes_length_(png_bytes, len(png_bytes))
-                handler = vision.VNImageRequestHandler.alloc().initWithData_options_(
-                    data, {}
-                )
-                page_texts.append(_recognize(vision, handler))
-            # PyMuPDF 默认会缓存解码过的内容，长 PDF 会越涨越高。
-            # 实测 121 页的文件：不清理时涨到约 700MB，每页清一次稳定在约 300MB。
-            pymupdf.TOOLS.store_shrink(100)
+            page_texts.append(ocr_pdf_page(page, dpi=dpi))
     return "\n\n".join(page_texts)
 
 

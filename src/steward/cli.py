@@ -16,7 +16,7 @@ from steward.document_index import DEFAULT_DB_PATH
 from steward.paths import OUTPUT_DIR
 
 
-def run_index(target_dir, db_path, force=False):
+def run_index(target_dir, db_path, force=False, reextract=None):
     """加载本地模型并为目录建立 document 内容索引。
 
     force：默认 False，走增量。传 True 强制对所有文件重新提取/分段/向量化，
@@ -32,7 +32,10 @@ def run_index(target_dir, db_path, force=False):
     embedder = LocalEmbedder()
 
     try:
-        stats = indexing.build_index(target_dir, embedder, db_path=db_path, force=force)
+        stats = indexing.build_index(
+            target_dir, embedder, db_path=db_path, force=force,
+            reextract_suffixes=reextract or (),
+        )
     except FileNotFoundError as e:
         # 目标目录不可达（比如外置盘没连接）——不打印一堆 traceback 吓用户，
         # 老实说清楚原因就够了。
@@ -675,6 +678,16 @@ def main():
             "吃到新逻辑——增量判断只看文件内容变没变，看不出处理逻辑变没变。"
         ),
     )
+    index_parser.add_argument(
+        "--reextract",
+        action="append",
+        metavar="后缀",
+        help=(
+            "只对这种后缀的文件强制重新提取（可以写多次，例如 --reextract pdf）。"
+            "比 --force 范围小：PDF 接入按页 OCR 之后，用它给已入库的 PDF 补做一次，"
+            "其他文件照常走增量。之后跑 tag，这些文件会自动重新打标签。"
+        ),
+    )
 
     search_parser = subparsers.add_parser(
         "search", help="用自然语言搜索已建立索引的 document", parents=[db_parent]
@@ -802,7 +815,7 @@ def main():
     args = parser.parse_args()
 
     if args.command == "index":
-        run_index(args.target_dir, args.db, force=args.force)
+        run_index(args.target_dir, args.db, force=args.force, reextract=args.reextract)
     elif args.command == "search":
         run_search(args.query, args.db, args.top_k, args.candidates)
     elif args.command == "tag":

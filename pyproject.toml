@@ -32,6 +32,9 @@ dependencies = [
     "olefile",
     "send2trash",
     "modelscope",
+    # OCR 用 macOS 自带的 Vision 框架，只在 macOS 上装；其他平台没有 OCR，
+    # 提取 PDF 时自动退回只读文字层。
+    "pyobjc-framework-Vision; sys_platform == 'darwin'",
 ]
 
 [project.scripts]

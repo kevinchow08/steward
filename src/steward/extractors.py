@@ -11,6 +11,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Optional
 
+from steward.masking import mask_sensitive_numbers
+
 
 # 单个文件提取的超时时间。个别下载损坏的文件（比如把 HTTP 错误响应存成了 .pdf）
 # 会让 PDF 库的容错解析陷入极慢的恢复尝试，不设超时的话可能拖住整批索引。
@@ -86,7 +88,8 @@ def _dispatch_extract(suffix, path):
     """按后缀分发到对应的提取函数，返回 (text, extractor_name)。"""
 
     if suffix == ".pdf":
-        return _extract_pdf(path), "pymupdf"
+        # PDF 会按页补 OCR，用了什么提取方式由 _extract_pdf 自己如实返回。
+        return _extract_pdf(path)
     elif suffix == ".docx":
         return _extract_docx(path), "python-docx"
     elif suffix == ".doc":
@@ -130,10 +133,12 @@ def extract_text(file_path):
     # 那个卡住的线程会变成孤儿线程留在后台，但不会占用下一份文件要用的 worker 名额。
     # 如果复用一个固定大小的共享池，一旦某个 worker 被卡死的任务占住，就永久少了一条
     # 处理后续文件的产能，只有重启进程才能恢复。
+    # PDF 要按页补 OCR，比别的格式慢得多，单独放宽超时，见 PDF_EXTRACTION_TIMEOUT_SECONDS。
+    timeout = PDF_EXTRACTION_TIMEOUT_SECONDS if suffix == ".pdf" else EXTRACTION_TIMEOUT_SECONDS
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     future = executor.submit(_dispatch_extract, suffix, path)
     try:
-        text, extractor = future.result(timeout=EXTRACTION_TIMEOUT_SECONDS)
+        text, extractor = future.result(timeout=timeout)
         executor.shutdown(wait=False)
     except concurrent.futures.TimeoutError:
         executor.shutdown(wait=False)
@@ -141,7 +146,7 @@ def extract_text(file_path):
             path=str(path),
             status="error",
             extractor=None,
-            error=f"提取超时（超过 {EXTRACTION_TIMEOUT_SECONDS} 秒），文件可能已损坏",
+            error=f"提取超时（超过 {timeout} 秒），文件可能已损坏",
         )
     except Exception as exc:  # 单文件异常转为记录，不阻塞整批索引
         executor.shutdown(wait=False)
@@ -152,7 +157,9 @@ def extract_text(file_path):
             error=f"{type(exc).__name__}: {exc}",
         )
 
-    text = _normalize_text(text)
+    # 遮挡身份证号、手机号放在这里，是因为这是所有格式出口的唯一汇合点：
+    # 之后写库、切块、建关键词索引、发给打标签模型的，都是遮过的文字。
+    text = mask_sensitive_numbers(_normalize_text(text))
     status = "success" if text else "no_text"
     return ExtractionResult(
         path=str(path),
@@ -440,7 +447,10 @@ def _extract_json(path):
 
 
 def _extract_pdf(path):
-    """提取 PDF 的文字层；扫描版 PDF 没有文字层时返回空字符串。
+    """提取 PDF 的文字，返回 (text, extractor_name)。
+
+    先读文字层，有图片的页再用 OCR 补文字层缺的内容，见
+    _merge_pdf_pages_with_ocr()。扫描版 PDF 没有文字层，内容就全部来自 OCR。
 
     原本用 pypdf，换成了 pymupdf（import 名字还是 fitz，是历史遗留的旧包名，
     库本身已经改名叫 pymupdf 了）——真实撞到过 pypdf 在某一类 PDF 上的解析
@@ -459,10 +469,196 @@ def _extract_pdf(path):
 
     doc = fitz.open(str(path))
     try:
-        pages = [page.get_text() for page in doc]
+        return _merge_pdf_pages_with_ocr(doc)
     finally:
         doc.close()
-    return "\n\n".join(pages)
+
+
+# 一份 PDF 最多花多少秒做 OCR。超过之后剩下的页只用文字层，不再识别——
+# 这样即使遇到几百页的扫描件，文字层和已经识别出的页也不会因为超时一起丢掉。
+# 按实测单页 0.3 秒（P95 约 0.5 秒）算，180 秒够处理 300-600 页。
+PDF_OCR_TIME_BUDGET_SECONDS = 180
+
+# PDF 的整体超时 = 普通超时 + OCR 预算。读文字层这一步还是受原来 30 秒的保护
+# （损坏文件卡死在解析阶段时，最多多等 OCR 预算这么久），OCR 本身靠上面的预算收尾。
+PDF_EXTRACTION_TIMEOUT_SECONDS = EXTRACTION_TIMEOUT_SECONDS + PDF_OCR_TIME_BUDGET_SECONDS
+
+# OCR 出来的一行，去掉空白后少于这么多字，就不往文字层里补——单个字、
+# 单个标点多半是识别噪音，补进去只会污染关键词索引。
+_MIN_OCR_LINE_CHARS = 2
+
+# 一页上没有图片时，矢量曲线段达到这个数量也要做 OCR。
+# 有些 PDF 的字不是文字，而是用曲线把字形"画"出来的：真实语料里的电子发票，
+# 填进去的日期、金额、销售方就是这样（一页 1318 段曲线），PPT 导出时选
+# "文字转曲线"也是。这些字不在文字层里，也不是图片，只有整页渲染后 OCR 才读得到。
+# 200 是按真实语料定的：1141 页里，没有图片的页曲线段要么是 0（590 页），
+# 要么在 1000 以上（72 页），中间只有 6 页。普通表格边框、下划线用的是
+# 直线段，不算在内，不会因为画了几条线就触发 OCR。
+OCR_MIN_CURVE_SEGMENTS = 200
+
+_WHITESPACE_PATTERN = re.compile(r"\s+")
+
+
+def _compact(text):
+    """去掉所有空白，用来比较"这行字文字层里有没有"。
+
+    文字层和 OCR 的换行、空格位置经常对不上（同一句话一边是一行，另一边
+    断成两行），去掉空白之后再比，才不会把已有的内容当成新内容重复补进去。
+    """
+
+    return _WHITESPACE_PATTERN.sub("", text)
+
+
+def _page_needs_ocr(page):
+    """判断这一页要不要做 OCR：页面上有文字层以外、看得见的字的可能，就做。
+
+    两种情况：
+    1. 页面上有图片（扫描件、截图、二维码、印章……）。
+    2. 页面上有大量矢量曲线，可能是"画"出来的字，见 OCR_MIN_CURVE_SEGMENTS。
+
+    都没有的页，渲染出来的字全部来自文字层，OCR 读不到新东西，跳过。
+    先查图片：get_images() 很快；get_drawings() 要遍历页面上所有图形，慢一些，
+    只在没有图片时才查。
+    """
+
+    if page.get_images():
+        return True
+    curve_segments = 0
+    for drawing in page.get_drawings():
+        # items 里每一项是一段路径，第一个元素是类型："c" 曲线、"l" 直线、"re" 矩形……
+        curve_segments += sum(1 for item in drawing["items"] if item[0] == "c")
+        if curve_segments >= OCR_MIN_CURVE_SEGMENTS:
+            return True
+    return False
+
+
+def _lines_missing_from_layer(ocr_lines, layer_text):
+    """从 OCR 结果里挑出文字层没有的行，返回 [(文字, 垂直中线), ...]，保持 OCR 原来的顺序。
+
+    ocr_lines 是 [(文字, 垂直中线, 左边缘), ...]，见 ocr.ocr_pdf_page_lines()。
+    """
+
+    layer_compact = _compact(layer_text)
+    missing = []
+    # seen 记的是"已经决定补进去的行"：OCR 结果里同一行出现两次时只补一次。
+    # 文字层里已有的行每次都会被下面的 layer_compact 判断挡掉，不需要记。
+    seen = set()
+    for text, middle, _left in ocr_lines:
+        line_compact = _compact(text)
+        if len(line_compact) < _MIN_OCR_LINE_CHARS:
+            continue
+        if line_compact in layer_compact or line_compact in seen:
+            continue
+        seen.add(line_compact)
+        missing.append((text.strip(), middle))
+    return missing
+
+
+def _insert_by_position(layer_blocks, missing):
+    """把补进来的行按页面上的位置插到文字层中间，返回这一页的完整文字。
+
+    layer_blocks 是 [(段落上边缘, 文字), ...]，按文字层原本的顺序排列。
+    missing 是 [(文字, 垂直中线), ...]。
+    做法：每一行补进来的字，插在"文字层里第一个上边缘比它的中线更靠下的段落"
+    前面。用中线比较的原因见 ocr._recognize_lines()：跟段落在同一行的字，会
+    稳定地排在这个段落后面。
+    文字层自己的顺序完全不动——不把整页重新按坐标排序，因为两栏排版的页面
+    按坐标排会把左右两栏的句子交错拼在一起，反而比原来更乱。
+
+    已知局限：两栏排版时，文字层通常先读完左栏再读右栏，右栏的段落位置又从
+    页面顶部开始。往下找"第一个更靠下的段落"会先在左栏里找到，右栏补进来的
+    行就会插进左栏。内容不会丢，只是顺序不完美。要处理好得同时比较横坐标、
+    判断分栏，目前需要补 OCR 的页面（发票、扫描件）大多是单栏，先不做。
+    """
+
+    # inserts[i] 放的是要插在第 i 个段落前面的行；最后一格放比所有段落都靠下的行。
+    inserts = [[] for _ in range(len(layer_blocks) + 1)]
+    for text, middle in missing:
+        position = len(layer_blocks)  # 找不到更靠下的段落，就放在最后
+        for i, (block_top, _block_text) in enumerate(layer_blocks):
+            if block_top > middle:
+                position = i
+                break
+        inserts[position].append(text)
+
+    parts = []
+    for i, (_block_top, block_text) in enumerate(layer_blocks):
+        parts.extend(inserts[i])
+        parts.append(block_text.strip())
+    parts.extend(inserts[-1])
+    return "\n".join(part for part in parts if part)
+
+
+def _merge_pdf_pages_with_ocr(doc):
+    """逐页读文字层；可能有文字层以外的字的页（见 _page_needs_ocr），再做一次 OCR，
+    把文字层缺的行按位置插回这一页。
+
+    为什么不是"OCR 字多就用 OCR"：真实语料里有一批电子发票，文字层只有表格的
+    栏目名（开票日期、购买方……），真正的日期、金额是用曲线画出来的字。OCR
+    两样都能读到，但会漏掉一些小字，总字数反而比文字层少（实测 644 对 713）。
+    按字数挑一个，日期就丢了。所以两边都要：文字层全部保留（PDF 自带的文字
+    比 OCR 准），OCR 只负责补文字层没有的部分。
+
+    为什么整页渲染后 OCR，而不是只把页面里的图片拿出来识别：只识别图片，
+    读不到"画"出来的字。那批发票页上的两张图片是二维码和印章，单独识别
+    一张读出 0 个字、一张约 30 个字，都没有日期。
+
+    按页处理，是因为一份 PDF 里可能只有几页是扫描的，其他页是正常文字。
+
+    返回 (text, extractor_name)。extractor_name 如实写出用了什么：
+    - "pymupdf"：只用了文字层（没有要 OCR 的页、OCR 没补到新内容，或者这台机器不能 OCR）
+    - "pymupdf+vision-ocr"：至少有一页补了 OCR 的内容
+    - 末尾带"(OCR 超时，部分页)"：OCR 预算用完，后面的页没识别
+    """
+
+    import time
+
+    from steward import ocr
+
+    started_at = time.monotonic()
+    ocr_available = True
+    ocr_used = False
+    budget_exceeded = False
+    pages = []
+
+    for page in doc:
+        layer_text = page.get_text()
+        page_text = layer_text
+
+        # ===== OCR 触发条件就在这一行 =====
+        if ocr_available and not budget_exceeded and _page_needs_ocr(page):
+            if time.monotonic() - started_at > PDF_OCR_TIME_BUDGET_SECONDS:
+                budget_exceeded = True
+            else:
+                try:
+                    ocr_lines = ocr.ocr_pdf_page_lines(page)
+                except ocr.OcrUnavailableError:
+                    # 不是 macOS，或者没装 Vision：退回只用文字层，跟接入 OCR 之前一样。
+                    ocr_available = False
+                    ocr_lines = []
+                except ocr.OcrFailedError:
+                    # 单页识别失败不影响其他页，也不影响这页的文字层。
+                    ocr_lines = []
+                missing = _lines_missing_from_layer(ocr_lines, layer_text)
+                if missing:
+                    ocr_used = True
+                    # "blocks" 模式按段落返回文字层，每段是一个 7 项的元组，
+                    # 这里直接拆开命名。类型 0 是文字段落，1 是图片占位，只要文字。
+                    # 段落的顺序和 get_text() 的顺序一致，文字层原本的顺序保留。
+                    layer_blocks = [
+                        (top, text)
+                        for _left, top, _right, _bottom, text, _block_no, block_type
+                        in page.get_text("blocks")
+                        if block_type == 0
+                    ]
+                    page_text = _insert_by_position(layer_blocks, missing)
+
+        pages.append(page_text)
+
+    extractor = "pymupdf+vision-ocr" if ocr_used else "pymupdf"
+    if budget_exceeded:
+        extractor += "(OCR 超时，部分页)"
+    return "\n\n".join(pages), extractor
 
 
 # 从 WordDocument 内部数据流里，筛出连续 4 个字符以上、看起来像正常文字的片段
