@@ -58,12 +58,12 @@ def _load_vision():
     try:
         import objc
         import Vision
-        from Foundation import NSData, NSURL
+        from Foundation import NSData, NSDictionary, NSURL
     except ImportError as exc:
         raise OcrUnavailableError(
             "OCR 需要 macOS 和 pyobjc-framework-Vision"
         ) from exc
-    return objc, Vision, NSData, NSURL
+    return objc, Vision, NSData, NSDictionary, NSURL
 
 
 def _recognize(vision, handler):
@@ -115,16 +115,21 @@ def _recognize_lines(vision, handler):
 def ocr_image(image_path):
     """识别一张图片，返回文字。图里没有字时返回空字符串。"""
 
-    objc, vision, _, nsurl = _load_vision()
+    objc, vision, _, nsdict, nsurl = _load_vision()
     path = Path(image_path).expanduser()
     if not path.is_file():
         raise OcrFailedError("图片文件不存在")
 
     # autorelease_pool：Objective-C 对象要到这个“池子”结束才释放。
     # 批量处理时如果不加，内存会一页一页涨上去。
+    # 注意 options 必须传原生 NSDictionary.dictionary() 而不能传 Python 的 {}：
+    # PyObjC 13 把 {} 包装成 OC_PythonDictionary 代理后，Vision 内部查不存在的
+    # 可选键时会触发 KeyError -> NSInvalidArgumentException (key does not exist)。
     with objc.autorelease_pool():
         url = nsurl.fileURLWithPath_(str(path))
-        handler = vision.VNImageRequestHandler.alloc().initWithURL_options_(url, {})
+        handler = vision.VNImageRequestHandler.alloc().initWithURL_options_(
+            url, nsdict.dictionary()
+        )
         return _recognize(vision, handler)
 
 
@@ -146,13 +151,15 @@ def ocr_pdf_page_lines(page, dpi=DEFAULT_PDF_DPI):
 
     import pymupdf
 
-    objc, vision, nsdata, _ = _load_vision()
+    objc, vision, nsdata, nsdict, _ = _load_vision()
     # 图片只放在内存里，不写临时文件。这些页面可能是证件扫描件，
     # 不落盘就不用操心清理，也避免进程崩溃后残留在磁盘上。
     png_bytes = page.get_pixmap(dpi=dpi).tobytes("png")
     with objc.autorelease_pool():
         data = nsdata.dataWithBytes_length_(png_bytes, len(png_bytes))
-        handler = vision.VNImageRequestHandler.alloc().initWithData_options_(data, {})
+        handler = vision.VNImageRequestHandler.alloc().initWithData_options_(
+            data, nsdict.dictionary()
+        )
         lines = _recognize_lines(vision, handler)
     # PyMuPDF 默认会缓存解码过的内容，长 PDF 会越涨越高。
     # 实测 121 页的文件：不清理时涨到约 700MB，每页清一次稳定在约 300MB。

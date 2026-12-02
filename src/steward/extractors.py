@@ -35,6 +35,7 @@ class ExtractionResult:
     text: str = ""
     extractor: Optional[str] = None
     error: Optional[str] = None
+    page_count: Optional[int] = None
 
     @property
     def char_count(self):
@@ -85,29 +86,30 @@ SUPPORTED_EXTENSIONS = {
 
 
 def _dispatch_extract(suffix, path):
-    """按后缀分发到对应的提取函数，返回 (text, extractor_name)。"""
+    """按后缀分发到对应的提取函数，返回 (text, extractor_name, page_count)。"""
 
     if suffix == ".pdf":
-        # PDF 会按页补 OCR，用了什么提取方式由 _extract_pdf 自己如实返回。
+        # PDF 会按页补 OCR，顺手带回总页数，供元数据表记录。
         return _extract_pdf(path)
     elif suffix == ".docx":
-        return _extract_docx(path), "python-docx"
+        return _extract_docx(path), "python-docx", None
     elif suffix == ".doc":
-        return _extract_doc(path), "olefile"
+        return _extract_doc(path), "olefile", None
     elif suffix in {".html", ".htm"}:
-        return _extract_html(path), "beautifulsoup4"
+        return _extract_html(path), "beautifulsoup4", None
     elif suffix == ".csv":
-        return _extract_csv(path), "python-csv"
+        return _extract_csv(path), "python-csv", None
     elif suffix == ".json":
-        return _extract_json(path), "python-json"
+        return _extract_json(path), "python-json", None
     elif suffix == ".xlsx":
-        return _extract_xlsx(path), "openpyxl"
+        return _extract_xlsx(path), "openpyxl", None
     elif suffix == ".xls":
-        return _extract_xls(path)
+        text, extractor_name = _extract_xls(path)
+        return text, extractor_name, None
     else:
         # 源码/脚本/配置/日志这些零散文本文件，全部落到这里，跟 TXT/MD 用同一个
         # 提取器——它们本质上都只是"纯文本"，不需要专门的解析逻辑。
-        return _extract_plain_text(path), "python-text"
+        return _extract_plain_text(path), "python-text", None
 
 
 def extract_text(file_path):
@@ -138,7 +140,7 @@ def extract_text(file_path):
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     future = executor.submit(_dispatch_extract, suffix, path)
     try:
-        text, extractor = future.result(timeout=timeout)
+        text, extractor, page_count = future.result(timeout=timeout)
         executor.shutdown(wait=False)
     except concurrent.futures.TimeoutError:
         executor.shutdown(wait=False)
@@ -166,6 +168,7 @@ def extract_text(file_path):
         status=status,
         text=text,
         extractor=extractor,
+        page_count=page_count,
     )
 
 
@@ -465,11 +468,13 @@ def _extract_pdf(path):
     退步（真实语料交叉对比，pymupdf 没有比 pypdf 更差的案例）。
     """
 
-    import fitz  # pymupdf 的 import 名字，历史遗留
+    import pymupdf
 
-    doc = fitz.open(str(path))
+    doc = pymupdf.open(str(path))
     try:
-        return _merge_pdf_pages_with_ocr(doc)
+        page_count = len(doc)
+        text, extractor = _merge_pdf_pages_with_ocr(doc)
+        return text, extractor, page_count
     finally:
         doc.close()
 

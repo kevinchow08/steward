@@ -31,6 +31,9 @@ REFRESH_LOCK_PATH = APP_DATA_DIR / "refresh.lock"
 REFRESH_LOG_PATH = APP_DATA_DIR / "refresh.log"
 REFRESH_LAST_RUN_PATH = APP_DATA_DIR / "refresh_last_run"
 
+# CLI 执行 steward search 时追加写的查询日志（离线跑评测脚本时不写入，避免刷屏污染）。
+SEARCH_LOG_PATH = APP_DATA_DIR / "search.log"
+
 
 def ensure_model_downloaded(local_dir, modelscope_id):
     """确保 local_dir 下有一份可加载的模型；没有就从 ModelScope 下载。

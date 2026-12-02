@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 
 from steward.document_index import DEFAULT_DB_PATH
-from steward.paths import OUTPUT_DIR
+from steward.paths import OUTPUT_DIR, SEARCH_LOG_PATH
 
 
 def run_index(target_dir, db_path, force=False, reextract=None):
@@ -56,17 +56,48 @@ def run_index(target_dir, db_path, force=False, reextract=None):
     print(f"数据库: {db_path}")
 
 
-def run_search(query, db_path, top_k, candidate_pool_size):
-    """加载本地模型，并在已有 document 索引中搜索，同时打印耗时与统计数据。
+def _append_search_log(query, results, stats, embed_load_seconds, rerank_load_seconds, total_seconds):
+    """把每次 CLI 搜索的关键参数、解析条件、各路命中和耗时追加写入 search.log。
 
-    两阶段检索：向量+关键词+标签三路粗筛出一批候选，交给本地 cross-encoder
-    重排序模型（bge-reranker-v2-m3）做最终精排，详见 semantic_search.py
-    的说明。粗筛阶段不再对稠密检索的原始相似度做硬性门槛过滤——"够不够
-    相关"完全交给重排序模型判断，这是撞到"银行流水"这个真实反例（向量
-    检索把一份不相关的 SQL migration 教程排到比真正相关的发票还高）之后
-    改的，重排序模型能正确分辨这种情况（实测那份教程被打到 -10.9 分，
-    真正相关的内容在 -2.6~+0.5 分之间）。
+    刻意不记录命中的正文片段（只记文件路径和分数），防止身份证/合同等敏感正文落在日志文件里。
     """
+    from datetime import datetime, timezone
+
+    parsed = stats.get("parsed_query") or {}
+    top_brief = ", ".join(f"{Path(r.path).name}({r.score:.2f})" for r in results[:3]) or "无命中"
+    filter_parts = []
+    if parsed.get("date_from") or parsed.get("date_to"):
+        filter_parts.append(f"date({parsed.get('date_type')})={parsed.get('date_from') or '*'}~{parsed.get('date_to') or '*'}")
+    if parsed.get("doc_kinds"):
+        filter_parts.append(f"kinds={','.join(parsed['doc_kinds'])}")
+    if parsed.get("location"):
+        filter_parts.append(f"loc={parsed['location']}")
+    filter_desc = "; ".join(filter_parts) if filter_parts else "none"
+
+    ts = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    search_core_sec = total_seconds - embed_load_seconds - rerank_load_seconds
+    line = (
+        f"[{ts}] query={query!r} | parser={parsed.get('parser_status', 'ok')} "
+        f"| filters={filter_desc} | topic={parsed.get('topic_query', query)!r} "
+        f"| allowed={stats.get('filtered_doc_count')} "
+        f"| hits(dense={stats['dense_hit_count']},sparse={stats['sparse_hit_count']},"
+        f"path={stats['path_hit_count']},tag={stats['tag_hit_count']}) "
+        f"| pool={stats['candidate_pool_size']} -> passed={stats['document_count']} "
+        f"| top3=[{top_brief}] "
+        f"| time(parse={stats.get('query_parse_seconds', 0.0):.2f}s,"
+        f"rerank={stats['rerank_seconds']:.2f}s,search={search_core_sec:.2f}s,total={total_seconds:.2f}s)\n"
+    )
+    try:
+        SEARCH_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(SEARCH_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError:
+        # 只读沙箱等极端环境下写不了日志时不影响搜索主流程
+        pass
+
+
+def run_search(query, db_path, top_k, candidate_pool_size, llm_base_url=None):
+    """加载本地模型，并在已有 document 索引中搜索，同时打印耗时与统计数据并记录 search.log。"""
 
     import time
     from steward import semantic_search
@@ -90,7 +121,7 @@ def run_search(query, db_path, top_k, candidate_pool_size):
     if candidate_pool_size is None:
         candidate_pool_size = semantic_search.DEFAULT_CANDIDATE_POOL_SIZE
 
-    # 2. 执行语义搜索，接收结果和详细耗时/计数
+    # 2. 执行语义搜索（含查询条件解析 + 硬过滤 + 四路粗筛 + 精排）
     results, stats = semantic_search.search_documents(
         query,
         embedder,
@@ -98,46 +129,62 @@ def run_search(query, db_path, top_k, candidate_pool_size):
         db_path=db_path,
         top_k=top_k,
         candidate_pool_size=candidate_pool_size,
+        llm_base_url=llm_base_url,
     )
 
     total_seconds = time.monotonic() - total_start
+    _append_search_log(
+        query,
+        results,
+        stats,
+        embed_model_load_seconds,
+        rerank_model_load_seconds,
+        total_seconds,
+    )
 
     if not results:
-        # 三路粗筛全部没有候选，或者候选交给重排序之后全部低于相关度门槛，
-        # 如实说没找到，不强行凑出 top_k 个看起来正常、实际不相关的结果。
         print("没有找到足够相关的内容。")
     else:
         for index, result in enumerate(results, start=1):
-            # 这个 score 是重排序模型给出的原始相关性分数，不是 0~1 的
-            # 相似度百分比，也不再是 RRF 融合分数——数值大致在 -11~+1 这个
-            # 区间，越高越相关，不要按"匹配度多少%"去解读。
             print(f"{index}. 重排序分数={result.score:.4f}")
             print(f"   文件: {result.path}")
             print(f"   chunk: {result.chunk_index}")
-            # 提取不出文字的文件（比如扫描版 PDF）只能靠文件名命中，没有片段可以展示。
             print(f"   片段: {semantic_search.compact_text(result.text) or '（没有可提取的文字，靠文件名命中）'}")
-        # document_count 是候选池（candidate_pool_size 个）里经过重排序、
-        # 通过相关度门槛的数量，不是"全语料里有多少真正相关"——粗筛阶段
-        # 已经把候选面限制在了候选池大小以内，语料里可能还有没进入候选池、
-        # 因此没被重排序看到的相关文档，想要不受候选池上限影响的完整列表，
-        # 用 `tags --tag` 按标签穷举查。
         if stats["document_count"] > len(results):
             print(f"（候选池 {stats['candidate_pool_size']} 个里，{stats['document_count']} 个通过重排序的"
                   f"相关度判断，这里只展示前 {len(results)} 个，加大 --top-k 看更多；"
                   "如果想要不受候选池上限影响的完整列表，用 tags --tag 按标签穷举查）")
 
     # 3. 打印性能与耗时监控信息
+    parsed = stats.get("parsed_query") or {}
     print("-" * 50)
     print("【性能与耗时统计】")
+    if parsed.get("parser_status") == "fallback_offline":
+        print("查询条件解析: 本地 llama-server 未启动，已自动使用本地规则兜底解析")
+    if parsed.get("has_filters"):
+        cond_items = []
+        if parsed.get("date_from") or parsed.get("date_to"):
+            label = "文件时间" if parsed.get("date_type") == "file" else "文档日期"
+            cond_items.append(f"{label}={parsed.get('date_from') or '*'}~{parsed.get('date_to') or '*'}")
+        if parsed.get("doc_kinds"):
+            cond_items.append(f"格式={','.join(parsed['doc_kinds'])}")
+        if parsed.get("location"):
+            cond_items.append(f"位置={parsed['location']}")
+        print(
+            f"生效过滤条件: {' | '.join(cond_items)} | 核心检索词={parsed.get('topic_query')!r} "
+            f"| 符合条件文档: {stats.get('filtered_doc_count')} 个"
+        )
     print(f"候选池大小: {stats['candidate_pool_size']} 个 | 通过重排序: {stats['document_count']} 个 "
           f"| 比较片段(chunks): {stats['chunk_count']} 个")
     print(f"向量检索命中: {stats['dense_hit_count']} 个文档 | 关键词检索命中: {stats['sparse_hit_count']} 个文档 "
           f"| 文件名/路径命中: {stats['path_hit_count']} 个文档 | 标签检索命中: {stats['tag_hit_count']} 个文档")
     print(f"embedding 模型加载耗时: {embed_model_load_seconds:.3f} 秒")
     print(f"重排序模型加载耗时: {rerank_model_load_seconds:.3f} 秒")
+    print(f"查询条件解析耗时: {stats.get('query_parse_seconds', 0.0):.3f} 秒")
     print(f"Query 向量化: {stats['query_embed_seconds']:.3f} 秒")
     print(f"向量检索耗时: {stats['vector_search_seconds']:.3f} 秒")
     print(f"关键词检索耗时: {stats['keyword_search_seconds']:.3f} 秒")
+    print(f"路径检索耗时: {stats['path_search_seconds']:.3f} 秒")
     print(f"标签检索耗时: {stats['tag_search_seconds']:.3f} 秒")
     print(f"重排序耗时: {stats['rerank_seconds']:.3f} 秒")
     print(f"搜索总耗时:   {total_seconds:.3f} 秒")
@@ -711,6 +758,11 @@ def main():
             "耗时跟这个数字线性增长（实测约每个候选 100~120 毫秒）。"
         ),
     )
+    search_parser.add_argument(
+        "--llm-base-url",
+        default=os.environ.get("STEWARD_LLM_BASE_URL"),
+        help="查询条件拆解调用的 llama-server 地址，不传则用默认本机 http://127.0.0.1:8080/v1。",
+    )
 
     tag_parser = subparsers.add_parser(
         "tag", help="对已有索引的文档批量打标签（开放式 reasoning + tags）", parents=[db_parent]
@@ -817,7 +869,7 @@ def main():
     if args.command == "index":
         run_index(args.target_dir, args.db, force=args.force, reextract=args.reextract)
     elif args.command == "search":
-        run_search(args.query, args.db, args.top_k, args.candidates)
+        run_search(args.query, args.db, args.top_k, args.candidates, llm_base_url=args.llm_base_url)
     elif args.command == "tag":
         run_tag(
             args.db,

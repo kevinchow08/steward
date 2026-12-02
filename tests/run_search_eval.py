@@ -31,6 +31,7 @@ import json
 import sys
 import time
 from collections import defaultdict
+from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -167,7 +168,18 @@ def main():
     parser.add_argument("--out", help="把这次的逐条结果存成 JSON，供以后 --compare 用")
     parser.add_argument("--compare", help="上一次 --out 存下的 JSON，逐条对比名次变化")
     parser.add_argument("--candidates", type=int, default=semantic_search.DEFAULT_CANDIDATE_POOL_SIZE)
+    parser.add_argument(
+        "--reference-date",
+        default="2026-11-04",
+        help="相对时间换算的参照日期（YYYY-MM-DD），默认对齐快照日期 2026-11-04",
+    )
+    parser.add_argument(
+        "--no-query-parse",
+        action="store_true",
+        help="关闭查询条件解析，仅跑常规四路混合检索（供消融对比用）",
+    )
     args = parser.parse_args()
+    ref_date = date.fromisoformat(args.reference_date)
 
     cases = json.loads(CASES_PATH.read_text(encoding="utf-8"))["cases"]
     if args.split != "all":
@@ -192,6 +204,7 @@ def main():
         results, stats = semantic_search.search_documents(
             case["query"], embedder, reranker,
             db_path=args.db, top_k=TOP_K, candidate_pool_size=args.candidates,
+            reference_date=ref_date, enable_query_parse=not args.no_query_parse,
         )
         seconds = time.monotonic() - t0
         ranked_paths = [r.path.replace(HOME, "", 1) for r in results]
@@ -199,6 +212,8 @@ def main():
         record = {
             "id": case["id"], "query": case["query"], "type": case["type"], "split": case["split"],
             "result_count": len(results), "seconds": round(seconds, 2),
+            "parsed_query": stats.get("parsed_query"),
+            "filtered_doc_count": stats.get("filtered_doc_count"),
             "top": [{"path": p, "score": round(r.score, 3),
                      "label": "relevant" if p in relevant else "acceptable" if p in acceptable else "-"}
                     for p, r in zip(ranked_paths, results)],
@@ -216,7 +231,12 @@ def main():
         print(f"{case['id']} {case['query']!r}: {mark}（{seconds:.1f}s）")
 
     print("-" * 50)
-    print(f"split={args.split}，共 {len(records)} 条")
+    if records:
+        avg_sec = mean([r["seconds"] for r in records])
+        max_sec = max(r["seconds"] for r in records)
+        print(f"split={args.split}，共 {len(records)} 条（平均耗时 {avg_sec:.2f}s，最长 {max_sec:.2f}s）")
+    else:
+        print(f"split={args.split}，共 0 条")
     print_summary(records)
 
     if args.compare:

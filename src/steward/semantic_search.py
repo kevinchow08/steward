@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 
 from steward.document_index import DEFAULT_DB_PATH, DocumentIndex
+from steward.metadata import searchable_folder_text
+from steward.query_parser import ParsedQuery, parse_search_query
 
 
 @dataclass
@@ -97,75 +99,124 @@ def search_documents(
     db_path=DEFAULT_DB_PATH,
     top_k=5,
     candidate_pool_size=DEFAULT_CANDIDATE_POOL_SIZE,
+    reference_date=None,
+    llm_base_url=None,
+    enable_query_parse=True,
 ):
-    """两阶段检索：先粗筛，后精排。
+    """带结构化条件过滤的两阶段混合检索：先解析硬条件缩小文档范围，再做四路粗筛 + 精排。
+
+    阶段零（条件拆解与硬过滤）：用 query_parser 拆出时间范围、文件格式、所在目录等硬条件。
+    如果有硬条件，先在 document_metadata 表上过滤出满足全部条件的 allowed_doc_ids：
+    - 在四路融合之前过滤，保证 30 个候选名额全部留给真正符合条件的文档（否则 60 多张 PDF
+      发票会把要找的 Excel 表格或特定月份文件挤出候选池）；
+    - 如果没有任何文档满足硬条件（比如搜"2023 年的餐饮发票"而库里最早是 2024 年），直接返回空，
+      不拿其它年份或格式的文件凑数；
+    - 后续粗筛和精排改用剥掉条件修饰词后的 topic_query（比如"2024年8月整理的 PTE 资料"剥成
+      "PTE 资料"），避免正文里没写"2024年8月整理"的目标文档在精排时被误判低分。
 
     阶段一（粗筛，负责召回率，宁可多捞、不要漏掉）：向量语义相似度 +
-    关键词精确匹配（FTS5 + bm25）+ 标签关键词匹配（同样是 FTS5 + bm25，
-    但匹配的是文档整体的标签，不是某个 chunk）三路结果按排名融合
-    （Reciprocal Rank Fusion），不是按原始分数加权——三路分数的数值尺度
-    完全不是一回事（余弦相似度是 0~1 的有界值，bm25 是跟语料规模有关的
-    无界值），硬要按百分比加权需要手调系数，而且没有验证数据支撑，不
-    可靠。RRF 只看各自的排名，不比较原始分数，天然公平。融合排序取前
-    `candidate_pool_size` 个，作为送去精排的候选池，这一步的排名/分数
-    只用来"选哪些候选"，不是最终展示用的分数。
-
-    标签这一路存在的意义：向量/关键词检索都是按 chunk 粒度算分的，一份文档
-    整体的主题如果没有集中体现在某一个 800 字符的 chunk 里，会在那两路检索
-    里"隐形"——但这个主题恰恰是打标签时模型看完整篇之后才提炼出来的，标签
-    检索能补上这个盲区（真实案例：一份带着"工程师思维"这个标签的文档，
-    在向量+关键词两路混合检索里排到了第 2 名，第 1 名是一份没有这个标签、
-    只是话题沾边的文档）。文件名/路径这一路见 _path_search() 的说明。
-
-    关键词/标签这两路都是字符三元组匹配（trigram），不是真正的分词，查询词
-    至少要 3 个字符才能命中——2 字短查询这两路都会搜不到东西，这是已知的
-    设计代价，不是 bug，向量检索没有长度限制，能接住这类短查询。
+    关键词精确匹配（FTS5 + bm25）+ 文件名/路径匹配 + 标签关键词匹配 四路结果按排名融合
+    （Reciprocal Rank Fusion），取前 `candidate_pool_size` 个作为送去精排的候选池。
 
     阶段二（精排，负责精确度）：候选池交给 cross-encoder 重排序模型
-    （reranker.py 的 LocalReranker），查询和每个候选的实际内容做真正的
-    交互式判断，用重排序自己的分数（见 _MIN_RERANK_SCORE）决定最终排序、
-    以及"够不够真的相关"——不再依赖粗筛阶段任何一路的原始分数去判断相关性。
-    唯一的例外是文件名完整包含查询的文件，见 _apply_filename_rule()。
+    （reranker.py 的 LocalReranker），用重排序分数（见 _MIN_RERANK_SCORE）决定最终排序
+    以及是否真正相关；唯一的例外是文件名完整包含查询的文件，见 _apply_filename_rule()。
 
     返回 (results, stats) 二元组，包含命中结果列表与详细耗时/计数统计。
     """
     import time
 
-    t0 = time.monotonic()
-    query_vector = embedder.embed_query(query)
-    query_embed_seconds = time.monotonic() - t0
+    if enable_query_parse:
+        parsed_query = parse_search_query(
+            query,
+            reference_date=reference_date,
+            llm_base_url=llm_base_url,
+        )
+    else:
+        parsed_query = ParsedQuery(raw_query=query, topic_query=query, parser_status="disabled")
+
+    effective_query = parsed_query.topic_query if parsed_query.has_filters else query
 
     with DocumentIndex(db_path) as index:
         model_id = index.get_model_id(embedder.info)
         if model_id is None:
             raise ValueError("当前 embedding 模型还没有对应的索引数据")
 
+        t_filter = time.monotonic()
+        if parsed_query.has_filters:
+            allowed_doc_ids = index.filter_document_ids(
+                date_from=parsed_query.date_from,
+                date_to=parsed_query.date_to,
+                date_type=parsed_query.date_type,
+                doc_kinds=parsed_query.doc_kinds,
+                location=parsed_query.location,
+            )
+        else:
+            allowed_doc_ids = None
+        filter_seconds = time.monotonic() - t_filter
+
+        # 注意区分两种状态：
+        # - allowed_doc_ids is None：查询没有带任何过滤条件，不限制范围，继续全库检索；
+        # - len(allowed_doc_ids) == 0：查询带了过滤条件，但库里 0 个文档满足，直接短路返回空。
+        # 不能简写成 `if not allowed_doc_ids:`，因为 Python 里 None 和空集合 set() 都是假值。
+        if allowed_doc_ids is not None and len(allowed_doc_ids) == 0:
+            return [], {
+                "query_parse_seconds": parsed_query.parse_seconds,
+                "filter_seconds": filter_seconds,
+                "parsed_query": parsed_query.to_dict(),
+                "filtered_doc_count": 0,
+                "query_embed_seconds": 0.0,
+                "rerank_seconds": 0.0,
+                "candidate_pool_size": 0,
+                "vector_search_seconds": 0.0,
+                "keyword_search_seconds": 0.0,
+                "tag_search_seconds": 0.0,
+                "path_search_seconds": 0.0,
+                "chunk_count": 0,
+                "top1_score": None,
+                "document_count": 0,
+                "dense_hit_count": 0,
+                "sparse_hit_count": 0,
+                "tag_hit_count": 0,
+                "path_hit_count": 0,
+            }
+
+        t0 = time.monotonic()
+        query_vector = embedder.embed_query(effective_query)
+        query_embed_seconds = time.monotonic() - t0
+
         t1 = time.monotonic()
-        dense_ranking, chunk_count = _dense_search(index, model_id, query_vector, embedder.info.normalized)
+        dense_ranking, chunk_count = _dense_search(
+            index, model_id, query_vector, embedder.info.normalized, allowed_doc_ids=allowed_doc_ids
+        )
         dense_seconds = time.monotonic() - t1
 
         t2 = time.monotonic()
-        sparse_ranking = _sparse_search(index, query)
+        sparse_ranking = _sparse_search(index, effective_query, allowed_doc_ids=allowed_doc_ids)
         sparse_seconds = time.monotonic() - t2
 
         t3 = time.monotonic()
-        tag_ranking = _tag_search(index, query)
+        tag_ranking = _tag_search(index, effective_query, allowed_doc_ids=allowed_doc_ids)
         tag_seconds = time.monotonic() - t3
 
         t5 = time.monotonic()
-        path_ranking = _path_search(index, query)
+        path_ranking = _path_search(index, effective_query, allowed_doc_ids=allowed_doc_ids)
         path_seconds = time.monotonic() - t5
 
     candidates = _rrf_merge(dense_ranking, sparse_ranking, path_ranking, tag_ranking)[:candidate_pool_size]
 
     t4 = time.monotonic()
-    reranked_all = _rerank(reranker, query, candidates)  # 完整排序，还没过滤
+    reranked_all = _rerank(reranker, effective_query, candidates)  # 完整排序，还没过滤
     rerank_seconds = time.monotonic() - t4
 
     reranked = _apply_filename_rule(query, reranked_all)
     results = reranked[:top_k]
 
     stats = {
+        "query_parse_seconds": parsed_query.parse_seconds,
+        "filter_seconds": filter_seconds,
+        "parsed_query": parsed_query.to_dict(),
+        "filtered_doc_count": len(allowed_doc_ids) if allowed_doc_ids is not None else None,
         "query_embed_seconds": query_embed_seconds,
         "rerank_seconds": rerank_seconds,
         "candidate_pool_size": len(candidates),
@@ -185,7 +236,7 @@ def search_documents(
     return results, stats
 
 
-def _dense_search(index, model_id, query_vector, normalized):
+def _dense_search(index, model_id, query_vector, normalized, allowed_doc_ids=None):
     """向量检索：把全部 chunk 向量一次性拼成一个矩阵，跟 query 向量做一次批量
     矩阵乘法算余弦相似度，不是之前那种逐行 Python 循环手算点积再比较——语料
     一大，矩阵运算比 Python 循环快得多。
@@ -196,7 +247,10 @@ def _dense_search(index, model_id, query_vector, normalized):
     POOL_SIZE 的注释）。这一路只负责"粗筛、尽量别漏掉"，"够不够真的相关"
     这个判断完全交给后面的重排序模型。
     """
-    rows = list(index.iter_search_vectors(model_id))
+    if allowed_doc_ids is None:
+        rows = list(index.iter_search_vectors(model_id))
+    else:
+        rows = [r for r in index.iter_search_vectors(model_id) if r["document_id"] in allowed_doc_ids]
     if not rows:
         return [], 0
 
@@ -251,7 +305,7 @@ def _build_fts_query(query):
     return " ".join('"' + word.replace('"', '""') + '"' for word in query.split())
 
 
-def _sparse_search(index, query):
+def _sparse_search(index, query, allowed_doc_ids=None):
     """关键词检索：按文档聚合（同一文档命中多个 chunk，只保留 bm25 分数最好的
     那个），返回按 bm25 从好到坏排好序的 (document_id, SearchResult) 列表。
     bm25 越小代表匹配度越高，这里"更好"的判断是 <，跟向量那边的 > 刚好相反，
@@ -264,6 +318,8 @@ def _sparse_search(index, query):
     best_by_document = {}
     for row in rows:
         doc_id = row["document_id"]
+        if allowed_doc_ids is not None and doc_id not in allowed_doc_ids:
+            continue
         current = best_by_document.get(doc_id)
         if current is None or row["bm25_score"] < current[0]:
             best_by_document[doc_id] = (
@@ -280,7 +336,7 @@ def _sparse_search(index, query):
     return [(doc_id, result) for doc_id, (_, result) in ranking]
 
 
-def _tag_search(index, query):
+def _tag_search(index, query, allowed_doc_ids=None):
     """标签关键词检索：一份文档只有一行索引记录（不像 chunk 那样一份文档
     可能命中好几行），不需要像 _sparse_search() 那样按文档聚合去重。
     展示用的"文本"是命中的标签原文，不是某一段正文——这份结果的价值本来
@@ -292,6 +348,8 @@ def _tag_search(index, query):
     rows = index.search_document_tags(fts_query)
     ranking = []
     for row in rows:
+        if allowed_doc_ids is not None and row["document_id"] not in allowed_doc_ids:
+            continue
         ranking.append((
             row["document_id"],
             SearchResult(
@@ -329,15 +387,14 @@ def _token_in_text(token, text):
     return token in text
 
 
-def _path_search(index, query):
+def _path_search(index, query, allowed_doc_ids=None):
     """文件名/路径检索：解决"正文里搜不到，但名字一看就是"的文件，比如提取不出文字的
     扫描版 PDF，向量和关键词两路根本看不到它们。
 
-    打分：查询词在文件名里对上算 1 分，只在文件夹名里对上算 0.5 分，再除以总词数。
-    只看路径最后三段（跟 _rerank_input 一致），不看后缀，否则查询里的"pdf"会命中
-    所有 PDF。这个分数只用来排名，最终是否相关仍由重排序模型判断。
-
-    没有用 FTS5：现在只有两千个路径左右，每次在内存里算一遍就够快，也不用改表结构。
+    打分：查询词在文件名（不含后缀）里对上算 1 分，在所在目录链路里对上算 0.5 分，再除以总词数。
+    目录部分直接复用数据库 document_metadata.dir_path 与 volume_label（由
+    searchable_folder_text 统一处理），不再每次手工切路径最后三段，因此多层嵌套的子目录
+    和外置卷标都能参与匹配，也不会误命中系统用户名。
     """
     tokens = _query_tokens(query)
     if not tokens:
@@ -345,9 +402,10 @@ def _path_search(index, query):
 
     scored = []
     for row in index.list_searchable_paths():
-        parts = Path(row["path"].lower()).parts[-3:]
-        name = Path(parts[-1]).stem
-        folders = "/".join(parts[:-1])
+        if allowed_doc_ids is not None and row["document_id"] not in allowed_doc_ids:
+            continue
+        name = Path(row["path"]).stem.lower()
+        folders = searchable_folder_text(row["dir_path"], row["volume_label"])
         points = 0.0
         for token in tokens:
             if _token_in_text(token, name):

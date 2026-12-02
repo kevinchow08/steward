@@ -5,12 +5,18 @@
 """
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 
+from steward.metadata import (
+    LOCATION_ALIASES,
+    build_document_metadata,
+    extract_content_date,
+)
 # DEFAULT_DB_PATH 现在统一在 steward.paths 里定义（跟模型目录、输出目录放一起，
 # 都是"跟安装位置无关的绝对路径"）。这里重新导出一次，保持
 # `from steward.document_index import DEFAULT_DB_PATH` 这个老的导入方式不失效。
@@ -35,6 +41,36 @@ def _derive_volume_label(resolved_path):
     return "本机"
 
 
+def _normalize_location_token(location):
+    """清洗模型或用户给出的目录位置词，去掉多余的'文件夹/目录'后缀并映射中英文系统目录别名。"""
+    loc = str(location).strip().strip("/").lower()
+    for suffix in ("文件夹", "目录", "folder", "directory"):
+        if loc.endswith(suffix) and len(loc) > len(suffix):
+            loc = loc[: -len(suffix)].strip()
+    return LOCATION_ALIASES.get(loc, loc)
+
+
+def _location_matches(loc, dir_path, volume_label):
+    """判断文件的目录链路（dir_path）或存储卷标（volume_label）是否命中目标位置词。"""
+    dir_lower = dir_path.lower()
+    vol_lower = volume_label.lower()
+
+    if "/" in loc:
+        full_chain = f"{vol_lower}/{dir_lower}".strip("/") if vol_lower != "本机" else dir_lower
+        return loc in full_chain
+
+    segments = [s for s in dir_lower.split("/") if s]
+    if vol_lower:
+        segments.append(vol_lower)
+
+    if loc.isascii():
+        # 英文短词按单词边界或单复数匹配，防止搜 "doc" 目录时误匹配到 "Documents"
+        pattern = re.compile(rf"(?<![a-z0-9]){re.escape(loc)}s?(?![a-z0-9])")
+        return any(pattern.search(seg) is not None for seg in segments)
+
+    return any(loc in seg for seg in segments)
+
+
 class DocumentIndex:
     """管理本地 SQLite 索引文件。"""
 
@@ -46,6 +82,9 @@ class DocumentIndex:
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA foreign_keys = ON")
         self._create_tables()
+        # 打开旧数据库（例如刚升级代码就直接跑 search，还没重跑过 index）时，
+        # 自动检查并为历史存量文档补齐一次 document_metadata；已补齐时毫秒级返回 0。
+        self.ensure_metadata_populated()
 
     def close(self):
         self.connection.close()
@@ -180,6 +219,29 @@ class DocumentIndex:
                出来的，标签检索能补上这个盲区。同样不受外键 ON DELETE CASCADE 管辖，
                需要在 save_tagging_result() 里手动同步维护。 */
             CREATE VIRTUAL TABLE IF NOT EXISTS document_tags_fts USING fts5(tags_text, tokenize='trigram');
+
+            /* 搜索条件硬过滤用的结构化元数据表（与 documents 一对一，级联删除）。
+               独立成表而不是往 documents 表加列，是为了不破坏已有快照库和主线的表结构：
+               旧库打开时自动建表，缺数据的行由 ensure_metadata_populated() 从现有
+               documents + extractions 表毫秒级回填，无需重新跑向量化。 */
+            CREATE TABLE IF NOT EXISTS document_metadata (
+                document_id INTEGER PRIMARY KEY,
+                doc_kind TEXT NOT NULL,
+                extension TEXT NOT NULL DEFAULT '',
+                page_count INTEGER,
+                file_mtime TEXT NOT NULL,
+                file_ctime TEXT,
+                content_date TEXT,
+                content_date_source TEXT,
+                effective_date TEXT NOT NULL,
+                dir_path TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_document_metadata_effective_date
+                ON document_metadata(effective_date);
+            CREATE INDEX IF NOT EXISTS idx_document_metadata_doc_kind
+                ON document_metadata(doc_kind);
             """
         )
 
@@ -226,6 +288,7 @@ class DocumentIndex:
         file_path = Path(path).expanduser().resolve()
         stat = file_path.stat()
         volume_label = _derive_volume_label(file_path)
+        birthtime_sec = getattr(stat, "st_birthtime", None)
 
         self.connection.execute(
             """
@@ -247,8 +310,48 @@ class DocumentIndex:
             "SELECT id FROM documents WHERE path = ?",
             (str(file_path),),
         ).fetchone()
+        document_id = row["id"]
+
+        # 同步维护结构化元数据：增量索引跳过未变化文件时不会再调 save_document_content()，
+        # 所以在登记文件这一步先把文件系统属性写入；若该文件此前已从正文抽出过 content_date
+        # 或 page_count，则在 ON CONFLICT 更新时保留下来不被冲掉。
+        meta = build_document_metadata(
+            resolved_path=file_path,
+            basic_type=basic_type,
+            mtime_ns=stat.st_mtime_ns,
+            birthtime_sec=birthtime_sec,
+        )
+        self.connection.execute(
+            """
+            INSERT INTO document_metadata
+                (document_id, doc_kind, extension, page_count, file_mtime, file_ctime,
+                 content_date, content_date_source, effective_date, dir_path)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(document_id) DO UPDATE SET
+                doc_kind = excluded.doc_kind,
+                extension = excluded.extension,
+                file_mtime = excluded.file_mtime,
+                file_ctime = COALESCE(excluded.file_ctime, document_metadata.file_ctime),
+                content_date = COALESCE(document_metadata.content_date, excluded.content_date),
+                content_date_source = COALESCE(document_metadata.content_date_source, excluded.content_date_source),
+                effective_date = COALESCE(document_metadata.content_date, excluded.content_date, excluded.file_mtime),
+                dir_path = excluded.dir_path
+            """,
+            (
+                document_id,
+                meta.doc_kind,
+                meta.extension,
+                meta.page_count,
+                meta.file_mtime,
+                meta.file_ctime,
+                meta.content_date,
+                meta.content_date_source,
+                meta.effective_date,
+                meta.dir_path,
+            ),
+        )
         self.connection.commit()
-        return row["id"]
+        return document_id
 
     def get_up_to_date_documents(self, model_id):
         """返回 {path: (size_bytes, mtime_ns)}，只包含"在当前 embedding 模型下
@@ -357,6 +460,41 @@ class DocumentIndex:
         ).fetchall()
         return [row[0] for row in rows]
 
+    def _refresh_metadata_from_content(self, document_id, full_text, page_count=None):
+        """当文档完成正文提取（或重提取 OCR）后，只更新跟正文相关的业务日期与页数这几个字段。
+
+        文件级基础属性（doc_kind / extension / file_mtime / dir_path）已经由前面的
+        upsert_document() 写好，这里不再重复计算。
+        注意这里对 content_date 不用 COALESCE 保留旧值，而是用新提取出的结果直接覆盖：
+        比如一份扫描版发票以前没有文字（content_date 是 NULL），这次跑了
+        index --reextract pdf 读出了开票日期，effective_date 就会从旧的 file_mtime
+        刷新成真正的开票日期。
+        """
+        doc_row = self.connection.execute(
+            "SELECT path FROM documents WHERE id = ?",
+            (document_id,),
+        ).fetchone()
+        if doc_row is None:
+            return
+        content_date, content_date_source = extract_content_date(doc_row["path"], full_text or "")
+        self.connection.execute(
+            """
+            UPDATE document_metadata
+            SET page_count = COALESCE(?, page_count),
+                content_date = ?,
+                content_date_source = ?,
+                effective_date = COALESCE(?, file_mtime)
+            WHERE document_id = ?
+            """,
+            (
+                page_count,
+                content_date,
+                content_date_source,
+                content_date,
+                document_id,
+            ),
+        )
+
     def save_project_extraction(self, document_id, full_text):
         """保存一个"项目"单位（代码仓库根目录）的自描述内容（README/package.json 摘要拼接）。
 
@@ -377,6 +515,7 @@ class DocumentIndex:
                 """,
                 (document_id, "project_readme", full_text, len(full_text), _utc_now()),
             )
+            self._refresh_metadata_from_content(document_id, full_text)
 
     def save_document_content(self, document_id, extraction, chunks, vectors, model_info):
         """保存一个文件的提取结果、chunk 和对应向量。
@@ -477,6 +616,12 @@ class DocumentIndex:
                         vector_array.tobytes(),
                     ),
                 )
+
+            self._refresh_metadata_from_content(
+                document_id,
+                extraction.text,
+                page_count=getattr(extraction, "page_count", None),
+            )
 
     def get_model_id(self, model_info):
         """按模型信息查找已入库的模型记录。"""
@@ -582,18 +727,171 @@ class DocumentIndex:
         except sqlite3.OperationalError:
             return []
 
+    def ensure_metadata_populated(self):
+        """为尚未写入 document_metadata 的历史存量记录补齐元数据（幂等，返回补齐行数）。
+
+        作用：升级代码后直接打开旧数据库跑 search / index 时，在 __init__ 阶段自动从库内现成的
+        documents + extractions 表毫秒级补齐元数据，无需重新提取文本或重算向量，也不引入任何
+        文档格式解析库依赖。全部补齐后，下面的查询不到 1 毫秒就会返回空列表直接退出。
+        """
+        rows = self.connection.execute(
+            """
+            SELECT d.id AS document_id, d.path AS path, d.basic_type AS basic_type,
+                   d.mtime_ns AS mtime_ns, COALESCE(x.full_text, '') AS full_text
+            FROM documents d
+            LEFT JOIN document_metadata m ON m.document_id = d.id
+            LEFT JOIN extractions x ON x.document_id = d.id
+            WHERE m.document_id IS NULL
+            """
+        ).fetchall()
+        if not rows:
+            return 0
+
+        batch = []
+        for row in rows:
+            path_obj = Path(row["path"])
+            birthtime_sec = None
+            try:
+                if path_obj.exists():
+                    birthtime_sec = getattr(path_obj.stat(), "st_birthtime", None)
+            except OSError:
+                pass
+
+            meta = build_document_metadata(
+                resolved_path=row["path"],
+                basic_type=row["basic_type"],
+                mtime_ns=row["mtime_ns"] or 0,
+                birthtime_sec=birthtime_sec,
+                full_text=row["full_text"],
+            )
+            batch.append((
+                row["document_id"],
+                meta.doc_kind,
+                meta.extension,
+                meta.page_count,
+                meta.file_mtime,
+                meta.file_ctime,
+                meta.content_date,
+                meta.content_date_source,
+                meta.effective_date,
+                meta.dir_path,
+            ))
+
+        with self.connection:
+            self.connection.executemany(
+                """
+                INSERT OR REPLACE INTO document_metadata
+                    (document_id, doc_kind, extension, page_count, file_mtime, file_ctime,
+                     content_date, content_date_source, effective_date, dir_path)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                batch,
+            )
+        return len(batch)
+
     def list_searchable_paths(self):
-        """返回当前存在的文档和代码文件的路径，给"文件名/路径"这一路检索用。图片和音视频
-        暂时不参与文档检索；相机原始文件（.raf 等）被归为 unknown，所以这里只列要保留的
-        类型，否则上千张照片混进来会挤掉真正的文档。"""
+        """返回当前存在的文档和代码文件的路径及目录元数据，给"文件名/路径"这一路检索用。
+
+        直接连表取出预先算好的 dir_path 和 volume_label，调用方（_path_search）不用再每次
+        手工截断绝对路径的最后三段，既消除了目录层深限制，也不会误匹配系统用户名。
+        图片和音视频暂时不参与文档检索；相机原始文件（.raf 等）被归为 unknown，这里只列
+        文档和代码类型，避免上千张照片挤占候选池。
+        """
         cursor = self.connection.execute(
             """
-            SELECT id AS document_id, path
-            FROM documents
-            WHERE is_present = 1 AND basic_type IN ('document', 'code')
+            SELECT d.id AS document_id,
+                   d.path AS path,
+                   d.volume_label AS volume_label,
+                   COALESCE(m.dir_path, '') AS dir_path
+            FROM documents d
+            LEFT JOIN document_metadata m ON m.document_id = d.id
+            WHERE d.is_present = 1 AND basic_type IN ('document', 'code')
             """
         )
         return cursor.fetchall()
+
+    def filter_document_ids(
+        self,
+        date_from=None,
+        date_to=None,
+        date_type="auto",
+        doc_kinds=(),
+        location=None,
+    ):
+        """按时间区间、文件格式类别、存放位置执行结构化硬过滤，返回匹配的 document_id 集合。
+
+        多维度之间是 AND 关系（同时满足）；doc_kinds 列表内部是 OR 关系（如"Word 或 PDF"）。
+        date_type="file" 时查文件修改日期 file_mtime（对应"整理/修改/下载时间"）；
+        默认 "auto" 时查 effective_date（有单据/业务日期优先按业务日期，无则按文件日期）。
+        """
+        clauses = ["d.is_present = 1"]
+        params = []
+
+        date_col = "m.file_mtime" if date_type == "file" else "m.effective_date"
+        if date_from:
+            clauses.append(f"{date_col} >= ?")
+            params.append(date_from)
+        if date_to:
+            clauses.append(f"{date_col} <= ?")
+            params.append(date_to)
+
+        kind_subclauses = []
+        for raw_kind in doc_kinds or ():
+            k = str(raw_kind).strip().lower().lstrip(".")
+            if not k:
+                continue
+            if k == "excel":
+                kind_subclauses.append("m.extension IN ('.xlsx', '.xls')")
+            elif k == "csv":
+                kind_subclauses.append("m.extension IN ('.csv', '.tsv')")
+            elif k == "json":
+                kind_subclauses.append("m.extension IN ('.json', '.jsonl')")
+            elif k in ("html", "htm", "web"):
+                kind_subclauses.append("m.doc_kind = 'web'")
+            elif k in ("ppt", "pptx", "presentation"):
+                kind_subclauses.append("m.doc_kind = 'presentation'")
+            elif k in ("doc", "docx", "word"):
+                kind_subclauses.append("m.doc_kind = 'word'")
+            elif k in ("md", "markdown"):
+                kind_subclauses.append("m.doc_kind = 'markdown'")
+            elif k in ("txt", "text"):
+                kind_subclauses.append("m.doc_kind = 'text'")
+            elif k in ("pdf", "spreadsheet", "data", "code", "project", "image", "media", "archive"):
+                kind_subclauses.append("m.doc_kind = ?")
+                params.append(k)
+            else:
+                kind_subclauses.append("m.extension = ?")
+                params.append(f".{k}")
+
+        if kind_subclauses:
+            clauses.append("(" + " OR ".join(kind_subclauses) + ")")
+
+        where_sql = " AND ".join(clauses)
+        rows = self.connection.execute(
+            f"""
+            SELECT d.id AS document_id, d.volume_label AS volume_label, m.dir_path AS dir_path
+            FROM documents d
+            JOIN document_metadata m ON m.document_id = d.id
+            WHERE {where_sql}
+            """,
+            params,
+        ).fetchall()
+
+        if not location:
+            return {row["document_id"] for row in rows}
+
+        # 位置过滤放在 Python 层做，有两个原因：
+        # 1. SQLite 内置的 LOWER() 只处理 ASCII 字符，遇到带大小写混合的非 ASCII 目录名不可靠；
+        # 2. 英文短目录名（如 "doc"）需要按路径段做词边界检查，否则会误命中 "Documents"。
+        loc = _normalize_location_token(location)
+        if not loc:
+            return {row["document_id"] for row in rows}
+
+        matched_ids = set()
+        for row in rows:
+            if _location_matches(loc, row["dir_path"] or "", row["volume_label"] or ""):
+                matched_ids.add(row["document_id"])
+        return matched_ids
 
     def _get_or_create_model(self, model_info):
         """取得模型记录；同一模型配置只保存一条。"""
