@@ -35,15 +35,21 @@ def _is_tabular_extractor(extractor_name):
     )
 
 
-# 一份文件切出来的 chunk 数超过这个上限，均匀抽样降到上限以内再去做 embedding——
-# 兜底的安全阀，管的是 embedding 成本，对所有格式统一生效，没有例外（早期版本
-# 里 JSON 数组在提取阶段单独做过一次"按记录抽样"，实测证明这个专属处理反而让
-# 最终覆盖面变差，已经去掉，见 extractors.py 里"代表性抽样工具包"那段注释里的
-# 实测数据）。500 这个数字覆盖了一本挺厚的书的量级（500 个 800 字符的 chunk ≈
-# 40 万字符），不是精确算出来的，后续发现不合适可以再调。只影响向量检索的
-# 覆盖率，不影响打标签——打标签是单独读一段摘要判断，不会因为 chunk 数量多就
-# 跟着变慢/变贵，两件事互不影响。
-MAX_CHUNKS_PER_DOCUMENT = 500
+# 把"切块/关键词索引落库"与"计算向量（Embedding）"两件事彻底解耦成两档阈值：
+# 1. 切块落库上限 MAX_STORED_CHUNKS_PER_DOCUMENT = 5000（约 350 万~400 万字符，相当于 5~6 本厚书合集）：
+#    所有正常的人类文档、电子书（如 58 万字的《Bogleheads》~900 段）、长篇周资料（84 万字 ~1200 段）
+#    都会 100% 完整切块写入 chunks 表和 chunks_fts 全文关键词表——既保证关键词检索绝不漏页，也保证
+#    后续 RAG 问答读取命中段前后的相邻段落（chunk_index ± 1）时页码与上下文严丝合缝、不跳段；
+#    只有像 118MB conversations.json（单文件切出 9 万+ 段）这种百兆级原始备份才由 5000 兜底拦住，
+#    避免单份机器日志把 SQLite FTS5 trigram 索引撑大几百 MB。
+# 2. 向量计算上限区分"正式文档"与"原始导出/日志"：
+#    - 人类正式文档 MAX_EMBED_CHUNKS_FORMAL = 2000（约 150 万字符，够装两到三本厚书，全量算向量）；
+#    - 原始导出备份（.json/.jsonl/.log）MAX_EMBED_CHUNKS_RAW = 500（即使存了 5000 段供关键词查，
+#      也只均匀挑 500 段跑 bge-m3 向量推理，防止单份大 JSON 拖慢整轮建索引）。
+MAX_STORED_CHUNKS_PER_DOCUMENT = 5000
+MAX_EMBED_CHUNKS_FORMAL = 2000
+MAX_EMBED_CHUNKS_RAW = 500
+RAW_LOG_EXTENSIONS = {".json", ".jsonl", ".log"}
 
 # extraction.text 本身（不是切出来的 chunk，是完整原始提取文本）超过这个字符数，
 # 落库前用 spread_sample_text() 压缩一份代表性摘要再存——管的是数据库体积，
@@ -113,6 +119,7 @@ def build_index(target_dir, embedder, db_path=DEFAULT_DB_PATH, force=False, reex
         "unsupported_files": 0,
         "skipped_unchanged_files": 0,
         "chunk_count": 0,
+        "embedded_chunk_count": 0,
         "project_count": 0,
         "removed_files": 0,
     }
@@ -186,15 +193,27 @@ def build_index(target_dir, embedder, db_path=DEFAULT_DB_PATH, force=False, reex
             else:
                 chunks = chunk_text(extraction.text)
 
-            if len(chunks) > MAX_CHUNKS_PER_DOCUMENT:
+            if len(chunks) > MAX_STORED_CHUNKS_PER_DOCUMENT:
                 original_chunk_count = len(chunks)
-                chunks = _sample_evenly(chunks, MAX_CHUNKS_PER_DOCUMENT)
+                chunks = _sample_evenly(chunks, MAX_STORED_CHUNKS_PER_DOCUMENT)
                 print(
                     f"  [Warning] {file_path} 切出 {original_chunk_count} 个片段，"
-                    f"超过上限 {MAX_CHUNKS_PER_DOCUMENT}，均匀抽样保留 {len(chunks)} "
-                    "个参与向量检索（不影响打标签，打标签走的是单独的摘要判断）。",
+                    f"超过极端大文件存储上限 {MAX_STORED_CHUNKS_PER_DOCUMENT}，"
+                    f"均匀抽样保留 {len(chunks)} 个写入索引。",
                     flush=True,
                 )
+
+            suffix = Path(file_path).suffix.lower()
+            embed_cap = MAX_EMBED_CHUNKS_RAW if suffix in RAW_LOG_EXTENSIONS else MAX_EMBED_CHUNKS_FORMAL
+            if len(chunks) > embed_cap:
+                chunks_to_embed = _sample_evenly(chunks, embed_cap)
+                print(
+                    f"  [Info] {file_path} 共保存 {len(chunks)} 个完整片段（全文关键词可搜），"
+                    f"均匀抽样其中 {len(chunks_to_embed)} 个片段生成向量。",
+                    flush=True,
+                )
+            else:
+                chunks_to_embed = chunks
 
             # 落库前的体积兜底：只改 extraction.text 这一份要存进数据库的副本，
             # 上面已经用完整原文切好的 chunk 不受影响。用 spread_sample_text()
@@ -214,8 +233,12 @@ def build_index(target_dir, embedder, db_path=DEFAULT_DB_PATH, force=False, reex
                     flush=True,
                 )
 
-            texts = [chunk.text for chunk in chunks]
-            vectors = embedder.embed_documents(texts)
+            texts_to_embed = [chunk.text for chunk in chunks_to_embed]
+            vectors = embedder.embed_documents(texts_to_embed)
+            vector_by_chunk_index = {
+                chunk.index: vector
+                for chunk, vector in zip(chunks_to_embed, vectors)
+            }
 
             index.save_document_content(
                 document_id,
@@ -223,11 +246,13 @@ def build_index(target_dir, embedder, db_path=DEFAULT_DB_PATH, force=False, reex
                 chunks,
                 vectors,
                 embedder.info,
+                vector_by_chunk_index=vector_by_chunk_index,
             )
 
             stats["indexed_files"] += 1
             stats[f"{extraction.status}_files"] += 1
             stats["chunk_count"] += len(chunks)
+            stats["embedded_chunk_count"] += len(chunks_to_embed)
             monitor.sample()
 
         # 幽灵条目清理：target_path 这棵子树下、这次运行没有扫到的旧记录（文件被

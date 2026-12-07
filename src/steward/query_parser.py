@@ -40,6 +40,9 @@ class ParsedQuery:
     date_type: str = "auto"  # "auto"（优先业务日期） | "file"（明确指整理/修改/下载等文件时间）
     doc_kinds: List[str] = field(default_factory=list)
     location: Optional[str] = None
+    # 当用户只给了硬过滤条件而没有额外内容主题词时（如"个人技术文档输出文件夹里的 HTML 网页"、
+    # "下载目录里的 PDF 文件"），标记为纯条件列举查询，避免拿被剥空的泛化词（如"网页/文件"）送进精排误杀结果。
+    is_pure_filter: bool = False
     parser_status: str = "ok"  # "ok" | "fallback_offline" | "fallback_error" | "disabled"
     parse_seconds: float = 0.0
 
@@ -408,10 +411,11 @@ def resolve_time_expression(
                 start_str = f"{y:04d}-{reference_date.month:02d}-{min(reference_date.day, max_d):02d}"
             return start_str, end_str, raw_recent
 
-    # 4. 整年：2023 年 / 去年 / 今年 / in 2023 / from 2024（纯四位数字必须带"年"或英文时间介词，防止误伤"2048 小游戏"）
+    # 4. 整年：2023 年 / 去年 / 今年 / in 2023 / from 2024 / for 2026
+    # （纯四位数字必须带"年"或英文时间介词，防止误伤"2048 小游戏"）
     m_year = re.search(
         r"((?<!\d)(?:19|20)\d{2}\s*年(?:度)?|今年|本年|去年|前年"
-        r"|(?i:\b(?:last|this)\s+year\b|\b(?:in|from)\s+(?:19|20)\d{2}\b))",
+        r"|(?i:\b(?:last|this)\s+year\b|\b(?:in|from|for|of)\s+(?:19|20)\d{2}\b))",
         text,
     )
     if m_year:
@@ -533,7 +537,8 @@ def _strip_conditions_from_query(
             p_esc = re.escape(phrase)
             cleaned = re.sub(
                 rf"(?:那份|那个|一份|要填的|用的|相关的|格式的)?\s*{p_esc}\s*"
-                rf"(?:文档|文件|表格|资料|格式|\b(?:files?|documents?|spreadsheets?|docs?)\b)?",
+                rf"(?:文档|文件|表格|资料|格式|网页|页面|版|幻灯片|演示文稿|"
+                rf"\b(?:files?|documents?|spreadsheets?|docs?|web\s*pages?|pages?|slides?|presentations?)\b)?",
                 " ",
                 cleaned,
                 flags=re.IGNORECASE,
@@ -542,7 +547,22 @@ def _strip_conditions_from_query(
     cleaned = re.sub(r"(?i)^\s*(?:的|里|中|有关|关于|相关|\b(?:for|about|of|in|on)\b)\s*", "", cleaned)
     cleaned = re.sub(r"(?i)\s*(?:的|里|\b(?:for|about|of|in|on)\b)\s*$", "", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned or raw_query
+    return cleaned
+
+
+# 剥除时间/格式/目录条件后，若只剩下空串、限定量词（"所有/全部"）或泛指"文件载体"的空壳词
+# （注意绝不含"发票/合同/简历"等具体业务体裁），说明用户本意就是按硬条件列举文件
+# （如"个人技术文档输出里的 HTML 网页"、"所有的 Excel 表格"、"下载文件夹里的文件"）。
+_PURE_CONTAINER_TOPIC_PATTERN = re.compile(
+    r"(?i)^(?:(?:所有|全部|这些|那些|我的|\b(?:all|my|the|these|those)\b)\s*)?"
+    r"(?:文件|文档|资料|材料|网页|页面|表格|数据表|电子表格|幻灯片|演示文稿|纯文本|文本|"
+    r"files?|documents?|docs?|web\s*pages?|pages?|spreadsheets?|slides?|presentations?)?$"
+)
+
+
+def _is_pure_filter_topic(stripped_topic: str) -> bool:
+    s = (stripped_topic or "").strip()
+    return not s or _PURE_CONTAINER_TOPIC_PATTERN.match(s) is not None
 
 
 _SYSTEM_PROMPT = (
@@ -643,7 +663,9 @@ def parse_search_query(
 
     # 4. 生成核心检索词 topic_query：
     #    - 没有任何过滤条件时，100% 锁定原始 query；
-    #    - 有过滤条件时，确定性剥除已转成硬过滤的时间/格式/位置词，避免模型漏剥或乱改。
+    #    - 有过滤条件时，确定性剥除已转成硬过滤的时间/格式/位置词，避免模型漏剥或乱改；
+    #    - 若剥完条件词后只剩空串或泛指容器词（如"文件/网页/表格"），标记 is_pure_filter=True。
+    is_pure_filter = False
     if not has_any_filter:
         topic_query = query
     else:
@@ -651,12 +673,16 @@ def parse_search_query(
             raw_query, matched_time_span, matched_format_phrases, location
         )
         llm_topic = (llm_parsed.get("topic_query") or "").strip() if llm_parsed else ""
-        # 如果确定性剥除已经把条件词拿干净且非空，优先用确定性剥除结果（保证绝不改写原词）；
-        # 若确定性剥除没剥动而模型给出了原句的合法子串，则采用模型切分结果。
-        if rule_stripped and rule_stripped != raw_query:
+        if _is_pure_filter_topic(rule_stripped) and _is_pure_filter_topic(llm_topic):
+            is_pure_filter = True
+            topic_query = ""
+        elif rule_stripped and rule_stripped != raw_query:
             topic_query = rule_stripped
-        elif llm_topic and llm_topic in raw_query:
+        elif llm_topic and llm_topic in raw_query and not _is_pure_filter_topic(llm_topic):
             topic_query = llm_topic
+        elif _is_pure_filter_topic(rule_stripped) and rule_stripped != raw_query:
+            is_pure_filter = True
+            topic_query = ""
         else:
             topic_query = rule_stripped or query
 
@@ -668,6 +694,7 @@ def parse_search_query(
         date_type=date_type,
         doc_kinds=doc_kinds,
         location=location,
+        is_pure_filter=is_pure_filter,
         parser_status=status,
         parse_seconds=elapsed,
     )

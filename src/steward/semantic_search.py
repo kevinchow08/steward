@@ -3,7 +3,7 @@
 设计，见 reranker.py 的说明）。"""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +24,9 @@ class SearchResult:
     # 展示时再用 compact_text() 压成一行摘要，不要存压缩后的文本：摘要太短，
     # 重排序模型只看摘要时经常判断不出相关性。
     text: str
+    # 被确定性折叠到当前主结果名下的同源/重复文件路径（例如同目录同名的 .md + .pdf 双胞胎，
+    # 或命中同一段完全相同正文的重复副本）。只在展示层提示，不额外占用前 top_k 的独立坑位。
+    folded_paths: list = field(default_factory=list)
 
 
 # Reciprocal Rank Fusion 用到的经验常数，是这个算法在信息检索领域惯用的固定值，
@@ -92,12 +95,17 @@ _PATH_SEARCH_LIMIT = 20
 _MIN_PATH_COVERAGE = 0.3
 
 
+# 默认返回前多少条搜索结果。粗筛和重排序在截取前已经全部完成，调为 10 不会增加任何计算耗时，
+# 同时能更好覆盖"某季度发票 / 某专题多篇文档"这类集合型查询。
+DEFAULT_TOP_K = 10
+
+
 def search_documents(
     query,
     embedder,
     reranker,
     db_path=DEFAULT_DB_PATH,
-    top_k=5,
+    top_k=DEFAULT_TOP_K,
     candidate_pool_size=DEFAULT_CANDIDATE_POOL_SIZE,
     reference_date=None,
     llm_base_url=None,
@@ -175,6 +183,48 @@ def search_documents(
                 "chunk_count": 0,
                 "top1_score": None,
                 "document_count": 0,
+                "folded_count": 0,
+                "dense_hit_count": 0,
+                "sparse_hit_count": 0,
+                "tag_hit_count": 0,
+                "path_hit_count": 0,
+            }
+
+        # 纯条件列举查询（如"个人技术文档输出文件夹里的 HTML 网页"）：用户没有给任何内容主题词，
+        # 所有过滤条件已经在 allowed_doc_ids 里精确兑现，直接按时间倒序列出并做同源折叠，不再送重排序误杀。
+        if allowed_doc_ids is not None and parsed_query.is_pure_filter:
+            pure_rows = index.list_documents_for_pure_filter(allowed_doc_ids)
+            raw_items = [
+                SearchResult(
+                    path=row["path"],
+                    score=1.0,
+                    chunk_index=row["chunk_index"],
+                    text=row["chunk_text"],
+                )
+                for row in pure_rows
+            ]
+            deduped = _prioritize_and_fold_results(
+                query,
+                raw_items,
+                requested_doc_kinds=parsed_query.doc_kinds,
+            )
+            results = deduped[:top_k]
+            return results, {
+                "query_parse_seconds": parsed_query.parse_seconds,
+                "filter_seconds": filter_seconds,
+                "parsed_query": parsed_query.to_dict(),
+                "filtered_doc_count": len(allowed_doc_ids),
+                "query_embed_seconds": 0.0,
+                "rerank_seconds": 0.0,
+                "candidate_pool_size": len(raw_items),
+                "vector_search_seconds": 0.0,
+                "keyword_search_seconds": 0.0,
+                "tag_search_seconds": 0.0,
+                "path_search_seconds": 0.0,
+                "chunk_count": 0,
+                "top1_score": results[0].score if results else None,
+                "document_count": len(deduped),
+                "folded_count": len(raw_items) - len(deduped),
                 "dense_hit_count": 0,
                 "sparse_hit_count": 0,
                 "tag_hit_count": 0,
@@ -210,7 +260,12 @@ def search_documents(
     rerank_seconds = time.monotonic() - t4
 
     reranked = _apply_filename_rule(query, reranked_all)
-    results = reranked[:top_k]
+    deduped = _prioritize_and_fold_results(
+        query,
+        reranked,
+        requested_doc_kinds=parsed_query.doc_kinds,
+    )
+    results = deduped[:top_k]
 
     stats = {
         "query_parse_seconds": parsed_query.parse_seconds,
@@ -226,7 +281,8 @@ def search_documents(
         "path_search_seconds": path_seconds,
         "chunk_count": chunk_count,
         "top1_score": reranked_all[0].score if reranked_all else None,
-        "document_count": len(reranked),
+        "document_count": len(deduped),
+        "folded_count": len(reranked) - len(deduped),
         "dense_hit_count": len(dense_ranking),
         "sparse_hit_count": len(sparse_ranking),
         "tag_hit_count": len(tag_ranking),
@@ -477,6 +533,124 @@ def _apply_filename_rule(query, reranked_all):
     ]
     kept.sort(key=lambda r: not _filename_contains_query(query, r.path))  # False 排在 True 前面
     return kept
+
+
+# 机器导出的原始对话备份与运行日志后缀。用户日常检索时更希望先看到整理成文的正式文档
+# （.md/.pdf/.docx/.xlsx/.pptx/.txt/.html 等），而不是几百上千条堆在一起的原始 JSON 导出；
+# 但如果某个话题只存在于原始 JSON 备份里、没有任何正式文档命中，仍保留高置信度结果兜底展示。
+_RAW_EXPORT_EXTENSIONS = {".json", ".jsonl", ".log"}
+
+# 当用户未明确点名搜 JSON/日志（且非文件名精确命中）时，原始导出文件需要达到的独立精排门槛。
+# 原因：conversations.json 等长对话备份什么话题都顺嘴聊过，很容易在近领域负例（如 X07 量子计算 -1.24、
+# X11 小程序入门 -0.65）里擦过正式文档的 -1.5 宽松门槛冒头误报；而真正聊透某个话题的对话备份分数都在
+# 0.0 以上（实测如 N10 +0.55、T08 +1.88、N03 +4.39），卡 0.0 能精准滤掉擦边球误报且不伤真实兜底。
+_MIN_RAW_FALLBACK_RERANK_SCORE = 0.0
+
+# 跨文件判定"命中片段一字不差的重复副本"时的最小去空白字符数。
+# 过短的一行小标题（比如两章教程里都写了同一句二级标题）不算整段重复，设 80 字避开偶发短句撞车。
+_MIN_EXACT_FOLD_CHARS = 80
+
+_EXPLICIT_RAW_QUERY_PATTERN = re.compile(r"(?i)(?<![a-z0-9])(?:jsonl?|log)(?![a-z0-9])")
+
+
+def _explicitly_requests_raw_export(query, requested_doc_kinds=()):
+    """判断用户这次查询是否明确点名要找 JSON / 日志等原始数据文件。"""
+    normalized_kinds = {str(k).strip().lower().lstrip(".") for k in (requested_doc_kinds or ())}
+    if normalized_kinds & {"json", "jsonl", "data", "log"}:
+        return True
+    return _EXPLICIT_RAW_QUERY_PATTERN.search(query or "") is not None
+
+
+def _normalized_chunk_for_fold(result):
+    """提取用于"完全一致片段折叠"的净文本；无正文、标签命中或过短片段返回空串（不参与跨文件折叠）。"""
+    if result.chunk_index < 0 or not result.text or result.text.startswith("[标签命中]"):
+        return ""
+    compact = re.sub(r"\s+", "", result.text)
+    if len(compact) < _MIN_EXACT_FOLD_CHARS:
+        return ""
+    return compact
+
+
+def _prioritize_and_fold_results(query, kept_results, requested_doc_kinds=()):
+    """精排后的两步展示层收敛：1) 正式文档优先、原始 JSON/日志后置；2) 确定性同源/重复折叠。
+
+    为什么要严格区分"排名后置"和"折叠"两件事：
+    1. 排名后置（针对 .json/.jsonl/.log）：长对话 JSON 往往因为包含口语问答原话，重排序分数比提炼后的
+       正式技术笔记更高（如 N10、N11、T08），但它和正式笔记并不是"同一份文件的两个版本"，不能硬塞进某篇
+       笔记名下当副本。正确做法是在用户未点名搜 JSON/log 时，让通过门槛的人类正式文档排在前面，原始导出
+       退到正式文档后面；若全库只有 JSON 命中（0 份正式文档），JSON 自然留在第 1 名兜底。
+    2. 确定性折叠（写入主结果的 folded_paths）：只对"100% 确定装的是同一份内容"的候选收起坑位：
+       - 标准 A（同目录同名"双胞胎格式"）：同一文件夹下、去扩展名后的文件名相同（如同一份笔记的 .md 与 .pdf）；
+       - 标准 B（命中片段完全一致的重复副本）：两份文件命中的正文片段去空白后一字不差（如同一张电子发票或
+         身份证扫描件存了两处，或单项目 JSON 与 conversations.json 总表命中了同一段对话）。
+       故意不用"相似度 >= 75%/90%"这类模糊阈值：真实语料验证发现，不同季度的《研发部经费申请表.xlsx》因为
+       共用表格模板，5-gram 重合度高达 98.2%，模糊折叠会把不同季度的独立报表误折成一份。
+    """
+    if not kept_results:
+        return []
+
+    ordered = list(kept_results)
+    if not _explicitly_requests_raw_export(query, requested_doc_kinds):
+        ordered = [
+            item for item in ordered
+            if (
+                Path(item.path).suffix.lower() not in _RAW_EXPORT_EXTENSIONS
+                or _filename_contains_query(query, item.path)
+                or item.score >= _MIN_RAW_FALLBACK_RERANK_SCORE
+            )
+        ]
+
+        def _priority_tier(item):
+            is_exact_name = _filename_contains_query(query, item.path)
+            is_raw = Path(item.path).suffix.lower() in _RAW_EXPORT_EXTENSIONS
+            if is_exact_name and not is_raw:
+                return 0
+            if is_exact_name and is_raw:
+                return 1
+            if not is_raw:
+                return 2
+            return 3
+
+        # Python Timsort 是稳定排序：同一优先级梯队内部，完全保持原有的重排序分数从高到低顺序。
+        ordered.sort(key=_priority_tier)
+
+    primary_results = []
+    primary_meta = []  # [(parent_dir, stem_lower, norm_chunk), ...]
+
+    for candidate in ordered:
+        cand_path = Path(candidate.path)
+        cand_parent = cand_path.parent
+        cand_stem = cand_path.stem.lower()
+        cand_norm = _normalized_chunk_for_fold(candidate)
+
+        folded_into = None
+        for idx, (prim_parent, prim_stem, prim_norm) in enumerate(primary_meta):
+            primary = primary_results[idx]
+            if candidate.path == primary.path:
+                folded_into = primary
+                break
+            is_same_stem_twin = (cand_parent == prim_parent and cand_stem == prim_stem)
+            is_exact_chunk_copy = bool(cand_norm and prim_norm and cand_norm == prim_norm)
+            if is_same_stem_twin or is_exact_chunk_copy:
+                folded_into = primary
+                break
+
+        if folded_into is not None:
+            for p in [candidate.path, *candidate.folded_paths]:
+                if p != folded_into.path and p not in folded_into.folded_paths:
+                    folded_into.folded_paths.append(p)
+        else:
+            cloned = SearchResult(
+                path=candidate.path,
+                score=candidate.score,
+                chunk_index=candidate.chunk_index,
+                text=candidate.text,
+                folded_paths=list(candidate.folded_paths),
+            )
+            primary_results.append(cloned)
+            primary_meta.append((cand_parent, cand_stem, cand_norm))
+
+    return primary_results
 
 
 def _rerank_input(candidate):

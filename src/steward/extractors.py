@@ -62,6 +62,7 @@ SUPPORTED_EXTENSIONS = {
     ".pdf",
     ".docx",
     ".doc",
+    ".pptx",
     ".txt",
     ".md",
     ".markdown",
@@ -95,6 +96,8 @@ def _dispatch_extract(suffix, path):
         return _extract_docx(path), "python-docx", None
     elif suffix == ".doc":
         return _extract_doc(path), "olefile", None
+    elif suffix == ".pptx":
+        return _extract_pptx(path)
     elif suffix in {".html", ".htm"}:
         return _extract_html(path), "beautifulsoup4", None
     elif suffix == ".csv":
@@ -722,6 +725,46 @@ def _extract_docx(path):
                 blocks.append("\t".join(cells))
 
     return "\n".join(blocks)
+
+
+def _extract_pptx(path):
+    """提取 PPTX 每页幻灯片的文本框、组合图形文字、表格和演讲者备注，返回 (text, extractor_name, slide_count)。
+
+    很多演示文稿在幻灯片页面上只印简短标题，真正的讲解细节写在下方的演讲者备注（notes）里，
+    因此把备注一并提取出来，能明显提升演示文稿的语义检索召回率。
+    """
+
+    from pptx import Presentation
+
+    prs = Presentation(str(path))
+    slide_blocks = []
+
+    def _collect_shape_texts(shapes, out):
+        for shape in shapes:
+            # 组合图形（GroupShape）内部的文字藏在子图形里，需要递归展开
+            if hasattr(shape, "shapes"):
+                _collect_shape_texts(shape.shapes, out)
+            if getattr(shape, "has_text_frame", False):
+                for para in shape.text_frame.paragraphs:
+                    if para.text.strip():
+                        out.append(para.text.strip())
+            if getattr(shape, "has_table", False):
+                for row in shape.table.rows:
+                    cells = [cell.text.strip() for cell in row.cells]
+                    if any(cells):
+                        out.append("\t".join(cells))
+
+    for slide_idx, slide in enumerate(prs.slides, start=1):
+        lines = []
+        _collect_shape_texts(slide.shapes, lines)
+        if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
+            notes = slide.notes_slide.notes_text_frame.text.strip()
+            if notes:
+                lines.append(notes)
+        if lines:
+            slide_blocks.append(f"[slide {slide_idx}]\n" + "\n".join(lines))
+
+    return "\n\n".join(slide_blocks), "python-pptx", len(prs.slides)
 
 
 def _extract_html(path):

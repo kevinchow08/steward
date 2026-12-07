@@ -89,17 +89,33 @@ def resolve_labels(case, present_paths):
     return relevant, acceptable, missing
 
 
-def score_case(ranked_paths, relevant, acceptable):
+def score_case(ranked_paths, relevant, acceptable, folded_by_path=None):
     """给一条有正确答案的用例打分。acceptable 的文件先从结果里剔除、不占名次——
-    出现了不算错，也不算对。"""
+    出现了不算错，也不算对。
+
+    注意折叠文件的计分口径：
+    - Hit@1 / Hit@5 / MRR 只看主结果本身的名次（不靠挂在别人下面的折叠项混名次）；
+    - Recall@10 统计"用户在前 10 条结果里一共看到了多少份标注为 relevant 的文件"——如果同目录双胞胎
+      （如 F21 的 .md 与 .pdf）或完全重复扫描件（如 K08 的两份身份证）被确定性折叠到了主结果名下，
+      用户在终端已经直接看到了这几份同源路径，计入已召回集合（上限不超过 min(len(relevant), TOP_K)）。
+    """
+    folded_by_path = folded_by_path or {}
     judged = [p for p in ranked_paths if p not in acceptable][:TOP_K]
     first_hit = next((i + 1 for i, p in enumerate(judged) if p in relevant), None)
-    found = sum(1 for p in judged if p in relevant)
+    seen_relevant = set()
+    for p in judged:
+        if p in relevant:
+            seen_relevant.add(p)
+        for fp in folded_by_path.get(p, ()):
+            if fp in relevant:
+                seen_relevant.add(fp)
+    denom = min(len(relevant), TOP_K)
+    found = min(len(seen_relevant), denom)
     return {
         "hit1": 1.0 if first_hit == 1 else 0.0,
         "hit5": 1.0 if first_hit is not None and first_hit <= 5 else 0.0,
         "mrr": 1.0 / first_hit if first_hit else 0.0,
-        "recall10": found / min(len(relevant), TOP_K),
+        "recall10": found / denom,
         "first_hit_rank": first_hit,
     }
 
@@ -208,15 +224,27 @@ def main():
         )
         seconds = time.monotonic() - t0
         ranked_paths = [r.path.replace(HOME, "", 1) for r in results]
+        folded_by_path = {
+            r.path.replace(HOME, "", 1): [fp.replace(HOME, "", 1) for fp in r.folded_paths]
+            for r in results
+            if r.folded_paths
+        }
 
         record = {
             "id": case["id"], "query": case["query"], "type": case["type"], "split": case["split"],
-            "result_count": len(results), "seconds": round(seconds, 2),
+            "result_count": len(results), "folded_count": stats.get("folded_count", 0),
+            "seconds": round(seconds, 2),
             "parsed_query": stats.get("parsed_query"),
             "filtered_doc_count": stats.get("filtered_doc_count"),
-            "top": [{"path": p, "score": round(r.score, 3),
-                     "label": "relevant" if p in relevant else "acceptable" if p in acceptable else "-"}
-                    for p, r in zip(ranked_paths, results)],
+            "top": [
+                {
+                    "path": p,
+                    "score": round(r.score, 3),
+                    "label": "relevant" if p in relevant else "acceptable" if p in acceptable else "-",
+                    **({"folded": folded_by_path[p]} if p in folded_by_path else {}),
+                }
+                for p, r in zip(ranked_paths, results)
+            ],
         }
         if case["type"] == "negative":
             mark = "✅" if not results else f"❌ 返回了 {len(results)} 个"
@@ -224,7 +252,7 @@ def main():
             if not relevant:
                 print(f"⚠️  {case['id']} 展开后没有任何正确文件，跳过")
                 continue
-            record["metrics"] = score_case(ranked_paths, relevant, acceptable)
+            record["metrics"] = score_case(ranked_paths, relevant, acceptable, folded_by_path=folded_by_path)
             rank = record["metrics"]["first_hit_rank"]
             mark = f"第一个正确文件排第 {rank} 名" if rank else "❌ 前 10 名没有正确文件"
         records.append(record)

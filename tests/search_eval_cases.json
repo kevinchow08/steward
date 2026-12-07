@@ -7,7 +7,7 @@
   "范围：只评测文档检索。图片和 apk 暂不做，不进 relevant；同一查询下出现的图片放 acceptable。",
   "Claude 对话导出的 JSON（Data_from_Claude_Suspended/）：很多精确文件是从它提炼出来的。只要内容相关就可以进候选：已有更精确的文件时放 acceptable（应排在精确文件后面）；只有它能回答时放 relevant。",
   "scanned：扫描件，答案只在没有文字层的 PDF 正文里，用来衡量接入 OCR 前后的变化。",
-  "filter_time / filter_kind / filter_place：带条件的查询（时间、文件类型、位置）。发票按开票日期算，其他文件按文件时间算；相对时间（上个月、今年、去年）以快照日期 2026-11-04 为准。"
+  "filter_time / filter_kind / filter_place / filter_combo：带单维或多维组合条件的查询（时间、文件类型、位置及英文条件）。发票按开票日期算，其他文件按文件时间算；相对时间（上个月、今年、去年）以快照日期 2026-11-04 为准。"
  ],
  "cases": [
   {
@@ -2018,6 +2018,286 @@
    "relevant": [],
    "acceptable": [],
    "note": "位置 + 类型都对不上"
+  },
+  {
+   "id": "S05",
+   "query": "US Homelessness by Race",
+   "type": "scanned",
+   "split": "tune",
+   "status": "draft",
+   "relevant": [
+    "Documents/doc/PTE/PieC.pdf",
+    "Documents/doc/PTE/英联PTE DI 预测集合.pdf"
+   ],
+   "acceptable": [
+    "Documents/doc/PTE/"
+   ],
+   "note": "纯图片型 PTE 饼图讲义（OCR 前提取字数为 0），靠图表标题检索"
+  },
+  {
+   "id": "S06",
+   "query": "领军人才住房补贴",
+   "type": "scanned",
+   "split": "holdout",
+   "status": "draft",
+   "relevant": [
+    "Documents/doc/周凯文_住房补贴相关/政策性住房查询信息.pdf"
+   ],
+   "acceptable": [],
+   "note": "扫描版查询单（OCR 前字数为 0），文件名未出现'领军人才'字样"
+  },
+  {
+   "id": "S07",
+   "query": "Employment Agreement",
+   "type": "scanned",
+   "split": "tune",
+   "status": "draft",
+   "relevant": [
+    "Documents/doc/周凯文_住房补贴相关/劳动合同（1）.pdf",
+    "Documents/doc/周凯文_住房补贴相关/劳动合同（2）.pdf"
+   ],
+   "acceptable": [
+    "Documents/doc/周凯文_住房补贴相关/劳动合同（3）.pdf"
+   ],
+   "note": "中英双语扫描版劳动合同（OCR 前字数为 0），按正文英文条款标题检索"
+  },
+  {
+   "id": "S08",
+   "query": "华住酒店的工资纳税明细",
+   "type": "scanned",
+   "split": "holdout",
+   "status": "draft",
+   "relevant": [
+    "Documents/doc/符娴的日本签证材料/符娴的收入证明.pdf"
+   ],
+   "acceptable": [
+    "Documents/doc/符娴的日本签证材料/参保证明.pdf",
+    "Documents/doc/Data_from_Claude_Suspended/conversations.json"
+   ],
+   "note": "个税 App 截图转 PDF（OCR 前字数为 0），文件名不含单位名称；同时验证正式 PDF 排在 conversations.json 前面"
+  },
+  {
+   "id": "S09",
+   "query": "Most used Technology",
+   "type": "scanned",
+   "split": "tune",
+   "status": "draft",
+   "relevant": [
+    "Documents/doc/PTE/BarChart.pdf"
+   ],
+   "acceptable": [
+    "Documents/doc/PTE/"
+   ],
+   "note": "图片型柱状图讲义（OCR 前仅 22 字符页脚），按图内英文标题检索"
+  },
+  {
+   "id": "S10",
+   "query": "海南大学电子信息工程专业毕业",
+   "type": "scanned",
+   "split": "holdout",
+   "status": "draft",
+   "relevant": [
+    "Documents/doc/周凯文_住房补贴相关/毕业证书.pdf"
+   ],
+   "acceptable": [
+    "Documents/doc/周凯文的试用期述职报告.md"
+   ],
+   "note": "扫描版毕业证（OCR 前字数为 0），按院校与专业正文检索"
+  },
+  {
+   "id": "T19",
+   "query": "Nest 基于 RBAC 的权限控制",
+   "type": "topic",
+   "split": "tune",
+   "status": "draft",
+   "relevant": [
+    "Documents/doc/Nest 通关秘籍/70. 基于 RBAC 实现权限控制.md"
+   ],
+   "acceptable": [
+    "Documents/doc/Nest 通关秘籍/"
+   ],
+   "note": "209 篇 Nest 课程中定位 RBAC 专章"
+  },
+  {
+   "id": "T20",
+   "query": "Nest 用 Redis 实现排行榜",
+   "type": "topic",
+   "split": "holdout",
+   "status": "draft",
+   "relevant": [
+    "Documents/doc/Nest 通关秘籍/154. 基于 Redis 实现各种排行榜（周榜、月榜、年榜）.md"
+   ],
+   "acceptable": [
+    "Documents/doc/Nest 通关秘籍/"
+   ],
+   "note": "209 篇 Nest 课程中定位 Redis 排行榜实战章"
+  },
+  {
+   "id": "N25",
+   "query": "Next.js 怎么配置页面的 SEO 和 Metadata",
+   "type": "nl_question",
+   "split": "tune",
+   "status": "draft",
+   "relevant": [
+    "Documents/doc/next_document/24-Metadata 篇 7亩 基于配置.md",
+    "Documents/doc/next_document/25-Metadata 篇 7亩 基于文件.md",
+    "Documents/doc/next_document/53-实战篇 7亩 博客 7亩 SEO.md"
+   ],
+   "acceptable": [
+    "Documents/doc/next_document/"
+   ],
+   "note": "88 篇 Next.js 教程中定位 Metadata 与 SEO 章节"
+  },
+  {
+   "id": "N26",
+   "query": "Next.js 项目怎么接入 MDX 渲染文章",
+   "type": "nl_question",
+   "split": "holdout",
+   "status": "draft",
+   "relevant": [
+    "Documents/doc/next_document/30-配置篇 7亩 MDX.md",
+    "Documents/doc/next_document/52-实战篇 7亩 博客 7亩 Contentlayer.md"
+   ],
+   "acceptable": [
+    "Documents/doc/next_document/"
+   ],
+   "note": "88 篇 Next.js 教程中定位 MDX 配置与博客内容源章节"
+  },
+  {
+   "id": "F23",
+   "query": "2025年的研发部经费申请 Excel 表格",
+   "type": "filter_combo",
+   "split": "tune",
+   "status": "draft",
+   "relevant": [
+    "Documents/报销相关/2025二季度发票/25 年Q2应用后台研发部经费申请-雷克沙.xlsx",
+    "Documents/报销相关/2025三季度发票/25 年Q3应用后台研发部经费申请-雷克沙.xlsx",
+    "Documents/报销相关/2025四季度发票/25 年Q4应用后台研发部经费申请-雷克沙.xlsx"
+   ],
+   "acceptable": [],
+   "note": "时间 + 格式组合过滤：排除 2024/2026 年的申请表以及全部 PDF 发票"
+  },
+  {
+   "id": "F24",
+   "query": "今年6月整理的个人技术 PDF 文档",
+   "type": "filter_combo",
+   "split": "holdout",
+   "status": "draft",
+   "relevant": [
+    "Documents/doc/个人技术文档输出/小龙虾U盘业务评估.pdf",
+    "Documents/doc/个人技术文档输出/忆捷Openclaw龙虾U盘使用教程.pdf"
+   ],
+   "acceptable": [],
+   "note": "相对时间(2026-06) + 文件时间动作 + PDF 格式组合：排除同月整理的大量 .md 笔记与早期 PDF"
+  },
+  {
+   "id": "F25",
+   "query": "个人技术文档输出文件夹里的 HTML 网页",
+   "type": "filter_combo",
+   "split": "tune",
+   "status": "draft",
+   "relevant": [
+    "Documents/doc/个人技术文档输出/memory-leak-demo.html"
+   ],
+   "acceptable": [],
+   "note": "目录 + 格式组合：排除外层婚礼宾客指南.html 及 RN 实战课目录下的 30 个 html"
+  },
+  {
+   "id": "F26",
+   "query": "报销相关目录下的 PDF 经费管理办法",
+   "type": "filter_combo",
+   "split": "holdout",
+   "status": "draft",
+   "relevant": [
+    "Documents/报销相关/OP03-AD0019 江波龙集团年度团建活动经费管理办法.pdf"
+   ],
+   "acceptable": [
+    "Documents/报销相关/2026一季度发票/员工费用报销打印模板.pdf"
+   ],
+   "note": "目录 + 格式组合：排除同目录下的 Excel 团建审批表"
+  },
+  {
+   "id": "F27",
+   "query": "个人技术文档输出里 2024年11月整理的 RMA 文档",
+   "type": "filter_combo",
+   "split": "tune",
+   "status": "draft",
+   "relevant": [
+    "Documents/doc/个人技术文档输出/RMA项目工程化方案.md",
+    "Documents/doc/个人技术文档输出/RMASystem 项目编码规范说明.md",
+    "Documents/doc/个人技术文档输出/rma工期评估.md"
+   ],
+   "acceptable": [
+    "Documents/doc/个人技术文档输出/VW 移动端响应式实现原理.md"
+   ],
+   "note": "目录 + 时间组合：锁定 2024-11 在个人技术文档输出下整理的三份 RMA 文档"
+  },
+  {
+   "id": "F28",
+   "query": "Excel spreadsheets for 2026 budget application",
+   "type": "filter_combo",
+   "split": "holdout",
+   "status": "draft",
+   "relevant": [
+    "Documents/报销相关/2026一季度发票/26年Q1应用后台研发经费申请-雷克沙.xlsx",
+    "Documents/报销相关/2026二季度发票/26年Q2应用后台研发经费申请-雷克沙.xlsx"
+   ],
+   "acceptable": [
+    "Documents/报销相关/24 年Q3应用后台研发部经费申请-江波龙.xlsx",
+    "Documents/doc/Lexar软件项目提测申请单模板v1.1.xlsx"
+   ],
+   "note": "全英文 时间(2026) + 格式(Excel spreadsheets) 跨语言条件检索（24年Q3表文件修改时间为2026-03，放 acceptable）"
+  },
+  {
+   "id": "F29",
+   "query": "PDF dining invoices from March 2026",
+   "type": "filter_combo",
+   "split": "tune",
+   "status": "draft",
+   "relevant": [
+    "Documents/报销相关/2026一季度发票/餐饮1.pdf",
+    "Documents/报销相关/2026一季度发票/餐饮2.pdf",
+    "Documents/报销相关/2026一季度发票/餐饮4.pdf",
+    "Documents/报销相关/2026一季度发票/餐饮5.pdf",
+    "Documents/报销相关/2026二季度发票/餐饮1.pdf"
+   ],
+   "acceptable": [],
+   "note": "全英文 月份(March 2026) + 格式(PDF) 跨语言条件检索"
+  },
+  {
+   "id": "F30",
+   "query": "日本单次旅游文件夹里 2024年8月的 Word 模板",
+   "type": "filter_combo",
+   "split": "holdout",
+   "status": "draft",
+   "relevant": [
+    "Documents/doc/日本单次旅游/日本单次电子签证在职证明模板.docx"
+   ],
+   "acceptable": [
+    "Documents/doc/日本单次旅游/不随行父母同意函.docx",
+    "Documents/doc/日本单次旅游/自由职业者收入来源说明-日本.docx"
+   ],
+   "note": "目录 + 时间 + 格式 三维同时约束：排除同目录 PDF 模板与其他目录签证文件"
+  },
+  {
+   "id": "F31",
+   "query": "个人技术文档输出文件夹里的 Excel 表格",
+   "type": "negative",
+   "split": "tune",
+   "status": "draft",
+   "relevant": [],
+   "acceptable": [],
+   "note": "目录 + 格式组合负例：个人技术文档输出下只有 md/pdf/txt/html，没有任何 Excel 表格"
+  },
+  {
+   "id": "F32",
+   "query": "2026年的日本签证 Word 文档",
+   "type": "negative",
+   "split": "holdout",
+   "status": "draft",
+   "relevant": [],
+   "acceptable": [],
+   "note": "时间 + 格式组合负例：库里 Word 文档均为 2024 年 8 月，2026 年没有任何 Word 文档"
   }
  ]
 }

@@ -51,7 +51,11 @@ def run_index(target_dir, db_path, force=False, reextract=None):
     print(f"暂不支持: {stats['unsupported_files']}")
     print(f"跳过未变化文件: {stats['skipped_unchanged_files']}（增量索引生效，内容没变不重新处理）")
     print(f"标记为已消失: {stats['removed_files']}（这次没扫到，可能是删除/改名）")
-    print(f"文本片段: {stats['chunk_count']}")
+    embedded_cnt = stats.get("embedded_chunk_count", stats["chunk_count"])
+    if embedded_cnt < stats["chunk_count"]:
+        print(f"文本片段: {stats['chunk_count']}（其中生成向量: {embedded_cnt}，其余仍完整支持关键词检索与上下文读取）")
+    else:
+        print(f"文本片段: {stats['chunk_count']}")
     print(f"索引耗时: {stats['elapsed_seconds']:.2f} 秒")
     print(f"数据库: {db_path}")
 
@@ -82,7 +86,8 @@ def _append_search_log(query, results, stats, embed_load_seconds, rerank_load_se
         f"| allowed={stats.get('filtered_doc_count')} "
         f"| hits(dense={stats['dense_hit_count']},sparse={stats['sparse_hit_count']},"
         f"path={stats['path_hit_count']},tag={stats['tag_hit_count']}) "
-        f"| pool={stats['candidate_pool_size']} -> passed={stats['document_count']} "
+        f"| pool={stats['candidate_pool_size']} -> passed={stats['document_count']}"
+        f"(folded={stats.get('folded_count', 0)}) "
         f"| top3=[{top_brief}] "
         f"| time(parse={stats.get('query_parse_seconds', 0.0):.2f}s,"
         f"rerank={stats['rerank_seconds']:.2f}s,search={search_core_sec:.2f}s,total={total_seconds:.2f}s)\n"
@@ -148,6 +153,8 @@ def run_search(query, db_path, top_k, candidate_pool_size, llm_base_url=None):
         for index, result in enumerate(results, start=1):
             print(f"{index}. 重排序分数={result.score:.4f}")
             print(f"   文件: {result.path}")
+            if result.folded_paths:
+                print(f"   ↳ 已折叠同源/重复文件: {', '.join(result.folded_paths)}")
             print(f"   chunk: {result.chunk_index}")
             print(f"   片段: {semantic_search.compact_text(result.text) or '（没有可提取的文字，靠文件名命中）'}")
         if stats["document_count"] > len(results):
@@ -174,7 +181,8 @@ def run_search(query, db_path, top_k, candidate_pool_size, llm_base_url=None):
             f"生效过滤条件: {' | '.join(cond_items)} | 核心检索词={parsed.get('topic_query')!r} "
             f"| 符合条件文档: {stats.get('filtered_doc_count')} 个"
         )
-    print(f"候选池大小: {stats['candidate_pool_size']} 个 | 通过重排序: {stats['document_count']} 个 "
+    folded_note = f"（另已折叠同源/重复 {stats['folded_count']} 个）" if stats.get("folded_count") else ""
+    print(f"候选池大小: {stats['candidate_pool_size']} 个 | 通过重排序: {stats['document_count']} 个{folded_note} "
           f"| 比较片段(chunks): {stats['chunk_count']} 个")
     print(f"向量检索命中: {stats['dense_hit_count']} 个文档 | 关键词检索命中: {stats['sparse_hit_count']} 个文档 "
           f"| 文件名/路径命中: {stats['path_hit_count']} 个文档 | 标签检索命中: {stats['tag_hit_count']} 个文档")
@@ -743,8 +751,8 @@ def main():
     search_parser.add_argument(
         "--top-k",
         type=int,
-        default=5,
-        help="返回结果数量，默认 5",
+        default=10,
+        help="返回结果数量，默认 10",
     )
     search_parser.add_argument(
         "--candidates",

@@ -2,6 +2,7 @@ pyyaml
 psutil
 pymupdf
 python-docx
+python-pptx
 beautifulsoup4
 numpy
 sentence-transformers

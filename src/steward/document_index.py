@@ -517,15 +517,33 @@ class DocumentIndex:
             )
             self._refresh_metadata_from_content(document_id, full_text)
 
-    def save_document_content(self, document_id, extraction, chunks, vectors, model_info):
-        """保存一个文件的提取结果、chunk 和对应向量。
+    def save_document_content(
+        self,
+        document_id,
+        extraction,
+        chunks,
+        vectors,
+        model_info,
+        vector_by_chunk_index=None,
+    ):
+        """保存一个文件的提取结果、完整 chunk（含关键词索引）和对应向量。
+
+        支持"全量切块落库 + 子集计算向量"解耦：
+        - 不传 vector_by_chunk_index 时（常规文件及旧调用方）：要求 chunks 与 vectors 一一对应；
+        - 传了 vector_by_chunk_index（dict: {chunk.index: vector}）时：全部 chunks 完整写入
+          chunks 表和 chunks_fts 关键词表（保证全文关键词不漏页、未来 RAG 读取相邻 chunk_index ± 1
+          上下文不发生断层），仅对在字典中有向量的 chunk 写入 embeddings 表。
 
         同一个文件重新索引时，旧的提取结果、chunk 和向量会被级联删除，
         然后写入新版本，避免旧内容残留在搜索结果中。
         """
 
-        if len(chunks) != len(vectors):
-            raise ValueError("chunk 数量和向量数量不一致")
+        if vector_by_chunk_index is None:
+            if len(chunks) != len(vectors):
+                raise ValueError("chunk 数量和向量数量不一致")
+            vector_by_chunk_index = {
+                chunk.index: vector for chunk, vector in zip(chunks, vectors)
+            }
 
         model_id = self._get_or_create_model(model_info)
 
@@ -574,7 +592,7 @@ class DocumentIndex:
             )
             extraction_id = extraction_cursor.lastrowid
 
-            for chunk, vector in zip(chunks, vectors):
+            for chunk in chunks:
                 chunk_cursor = self.connection.execute(
                     """
                     INSERT INTO chunks
@@ -598,24 +616,26 @@ class DocumentIndex:
                     (chunk_id, chunk.text),
                 )
 
-                vector_array = np.asarray(vector, dtype=np.float32)
+                vector = vector_by_chunk_index.get(chunk.index)
+                if vector is not None:
+                    vector_array = np.asarray(vector, dtype=np.float32)
 
-                if vector_array.ndim != 1 or vector_array.shape[0] != model_info.dimension:
-                    raise ValueError("向量维度与模型信息不一致")
+                    if vector_array.ndim != 1 or vector_array.shape[0] != model_info.dimension:
+                        raise ValueError("向量维度与模型信息不一致")
 
-                self.connection.execute(
-                    """
-                    INSERT INTO embeddings
-                        (chunk_id, model_id, dimension, vector)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (
-                        chunk_id,
-                        model_id,
-                        model_info.dimension,
-                        vector_array.tobytes(),
-                    ),
-                )
+                    self.connection.execute(
+                        """
+                        INSERT INTO embeddings
+                            (chunk_id, model_id, dimension, vector)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (
+                            chunk_id,
+                            model_id,
+                            model_info.dimension,
+                            vector_array.tobytes(),
+                        ),
+                    )
 
             self._refresh_metadata_from_content(
                 document_id,
@@ -892,6 +912,33 @@ class DocumentIndex:
             if _location_matches(loc, row["dir_path"] or "", row["volume_label"] or ""):
                 matched_ids.add(row["document_id"])
         return matched_ids
+
+    def list_documents_for_pure_filter(self, document_ids):
+        """当用户查询只包含硬条件而没有额外内容主题词时（如"个人技术文档输出里的 HTML 网页"），
+        直接按文档日期倒序列出满足条件的文档及其首段预览文本，避免把空泛的载体词送进精排被误杀。
+        """
+        if not document_ids:
+            return []
+        ordered_ids = sorted(document_ids)
+        placeholders = ",".join("?" for _ in ordered_ids)
+        rows = self.connection.execute(
+            f"""
+            SELECT d.id AS document_id,
+                   d.path AS path,
+                   COALESCE(c.chunk_index, -1) AS chunk_index,
+                   COALESCE(c.text, '') AS chunk_text
+            FROM documents d
+            JOIN document_metadata m ON m.document_id = d.id
+            LEFT JOIN extractions x ON x.document_id = d.id
+            LEFT JOIN chunks c ON c.extraction_id = x.id AND c.chunk_index = 0
+            WHERE d.is_present = 1
+              AND d.basic_type IN ('document', 'code', 'data')
+              AND d.id IN ({placeholders})
+            ORDER BY m.effective_date DESC, d.mtime_ns DESC, d.path ASC
+            """,
+            ordered_ids,
+        ).fetchall()
+        return rows
 
     def _get_or_create_model(self, model_info):
         """取得模型记录；同一模型配置只保存一条。"""
