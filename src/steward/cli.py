@@ -49,13 +49,19 @@ def run_index(target_dir, db_path, force=False, reextract=None):
     print(f"无文字内容: {stats['no_text_files']}")
     print(f"提取失败: {stats['error_files']}")
     print(f"暂不支持: {stats['unsupported_files']}")
+    if stats.get("skipped_oversized_files"):
+        print(f"跳过超大机器产物切块: {stats['skipped_oversized_files']}（仅登记元数据，按文件名仍可搜）")
     print(f"跳过未变化文件: {stats['skipped_unchanged_files']}（增量索引生效，内容没变不重新处理）")
-    print(f"标记为已消失: {stats['removed_files']}（这次没扫到，可能是删除/改名）")
+    print(f"标记为已消失: {stats['removed_files']}（这次没扫到，可能是删除/改名/已加入 ignore）")
     embedded_cnt = stats.get("embedded_chunk_count", stats["chunk_count"])
     if embedded_cnt < stats["chunk_count"]:
         print(f"文本片段: {stats['chunk_count']}（其中生成向量: {embedded_cnt}，其余仍完整支持关键词检索与上下文读取）")
     else:
         print(f"文本片段: {stats['chunk_count']}")
+    if stats.get("top_noise_dirs"):
+        print("💡 提示：本次以下目录产生片段较多，如非个人文档可用 `steward ignore add <目录>` 排除：")
+        for item in stats["top_noise_dirs"]:
+            print(f"   - {item['dir']}（{item['chunks']} 段）")
     print(f"索引耗时: {stats['elapsed_seconds']:.2f} 秒")
     print(f"数据库: {db_path}")
 
@@ -198,7 +204,7 @@ def run_search(query, db_path, top_k, candidate_pool_size, llm_base_url=None):
     print(f"搜索总耗时:   {total_seconds:.3f} 秒")
 
 
-def run_tag(db_path, max_workers=8, force=False, llm_base_url=None):
+def run_tag(db_path, max_workers=8, force=False, retry_failed=False, llm_base_url=None):
     """为已有索引文本的文档批量执行打标签（开放式 reasoning + tags，不维护分类体系），并持久化。
 
     这个函数以前还接受 structural_base_url/structural_model 两个参数，是给 V3
@@ -212,6 +218,10 @@ def run_tag(db_path, max_workers=8, force=False, llm_base_url=None):
     逻辑本身"的改动之后，传 True 强制全部重新打一遍——增量判断只看内容变没变，
     看不出代码变没变，这种情况必须自己记得手动加这个参数。
 
+    retry_failed：默认 False。传 True 时在增量基础上额外重试历史 SLM 解析失败
+    的记录（status='untagged' 且非“内容过短”），避免全量 --force 重跑，也不在
+    默认后台 refresh 中引入死循环重试。
+
     llm_base_url：打标签要调用的 llama-server 地址。None（默认）时用
     run_tagging_pipeline 自己的默认值（本机 127.0.0.1:8080）。分发给别的
     同事用时，他们机器上没跑 llama-server，要指向一台在跑的机器——通过
@@ -222,12 +232,22 @@ def run_tag(db_path, max_workers=8, force=False, llm_base_url=None):
     from steward.document_index import DocumentIndex
     from steward.tagging import run_tagging_pipeline
 
-    print(f"🚀 启动打标签引擎（开放式 reasoning + tags{'，force 模式：全部重新打标签' if force else ''}）...")
+    if force:
+        mode_suffix = "，force 模式：全部重新打标签"
+    elif retry_failed:
+        mode_suffix = "，retry-failed 模式：增量 + 重试历史 SLM 失败文档"
+    else:
+        mode_suffix = ""
+    print(f"🚀 启动打标签引擎（开放式 reasoning + tags{mode_suffix}）...")
     if llm_base_url:
         print(f"   打标签调用的 llama-server: {llm_base_url}")
     start_time = time.monotonic()
 
-    pipeline_kwargs = {"max_workers": max_workers, "force": force}
+    pipeline_kwargs = {
+        "max_workers": max_workers,
+        "force": force,
+        "retry_failed": retry_failed,
+    }
     if llm_base_url:
         pipeline_kwargs["llm_base_url"] = llm_base_url
 
@@ -375,6 +395,83 @@ def run_schedule_setup(db_path):
     from steward.refresh import setup_schedule
 
     setup_schedule(db_path=db_path)
+
+
+def run_ignore(action, patterns=()):
+    """查看、新增或删除产品级全局忽略规则（~/Library/Application Support/Steward/ignore.txt）。"""
+    from steward.paths import IGNORE_FILE_PATH
+    from steward.scan import add_ignore_entry, list_ignore_entries, remove_ignore_entry
+
+    if action == "list":
+        entries = list_ignore_entries(IGNORE_FILE_PATH)
+        if not entries:
+            print(f"当前没有自定义全局忽略规则（配置文件路径: {IGNORE_FILE_PATH}）。")
+            print("用法示例: steward ignore add ~/Documents/Codex 'session-export-*'")
+            return
+        print(f"当前全局忽略规则（共 {len(entries)} 条，配置文件: {IGNORE_FILE_PATH}）：")
+        for i, entry in enumerate(entries, start=1):
+            print(f"  {i}. {entry}")
+        return
+
+    if action == "add":
+        if not patterns:
+            print("请提供至少一个要忽略的目录路径或通配符，例如: steward ignore add ~/Documents/Codex")
+            return
+        added_any = False
+        for pat in patterns:
+            normalized, added = add_ignore_entry(pat, IGNORE_FILE_PATH)
+            if added:
+                added_any = True
+                print(f"✅ 已添加忽略规则: {normalized}")
+            else:
+                print(f"ℹ️  规则已存在，跳过: {normalized}")
+        if added_any:
+            print("提示：对受管目录再跑一次普通增量 `steward index <目录>` 后，已忽略目录会自动清出检索，再跑 `steward prune` 可回收数据库体积。")
+        return
+
+    if action == "remove":
+        if not patterns:
+            print("请提供要移除的规则，例如: steward ignore remove ~/Documents/Codex")
+            return
+        total_removed = 0
+        for pat in patterns:
+            cnt = remove_ignore_entry(pat, IGNORE_FILE_PATH)
+            if cnt:
+                total_removed += cnt
+                print(f"✅ 已移除规则: {pat}")
+            else:
+                print(f"⚠️  未找到匹配规则: {pat}")
+        if total_removed:
+            print(f"共移除 {total_removed} 条规则。")
+
+
+def run_prune(db_path, dry_run=False):
+    """物理清理数据库中已标记为消失（is_present = 0）的幽灵索引记录并执行 VACUUM 瘦身。"""
+    import time
+    from steward.document_index import DocumentIndex
+
+    t0 = time.monotonic()
+    with DocumentIndex(db_path) as index:
+        stats = index.prune_absent_documents(dry_run=dry_run)
+    elapsed = time.monotonic() - t0
+
+    if dry_run:
+        print(
+            f"[预览模式，未改动数据库] 待清理幽灵文档: {stats['removed_documents']} 份，"
+            f"对应文本片段: {stats['removed_chunks']} 段。"
+        )
+        print(f"当前数据库体积: {_format_bytes(stats['size_before_bytes'])}（去掉 --dry-run 执行实际清理与 VACUUM）")
+        return
+
+    saved = max(0, stats["size_before_bytes"] - stats["size_after_bytes"])
+    print(
+        f"✅ 已物理清理 {stats['removed_documents']} 份已消失文档记录"
+        f"（{stats['removed_chunks']} 个文本片段），并完成 VACUUM。"
+    )
+    print(
+        f"数据库体积: {_format_bytes(stats['size_before_bytes'])} -> "
+        f"{_format_bytes(stats['size_after_bytes'])}（释放 {_format_bytes(saved)}，耗时 {elapsed:.2f} 秒）"
+    )
 
 
 def _format_bytes(n):
@@ -792,6 +889,14 @@ def main():
         ),
     )
     tag_parser.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help=(
+            "在增量模式基础上，额外重试之前 SLM 解析失败的文档与代码项目"
+            "（status='untagged' 且非“文本内容过短”），不触碰已经打完或内容过短的文档。"
+        ),
+    )
+    tag_parser.add_argument(
         "--llm-base-url",
         default=os.environ.get("STEWARD_LLM_BASE_URL"),
         help=(
@@ -872,6 +977,34 @@ def main():
         parents=[db_parent],
     )
 
+    ignore_parser = subparsers.add_parser(
+        "ignore",
+        help="管理全局忽略规则（排除不想索引的客户端工作区/导出目录或通配符）",
+    )
+    ignore_parser.add_argument(
+        "action",
+        nargs="?",
+        choices=["list", "add", "remove"],
+        default="list",
+        help="操作类型：list（查看，默认）/ add（新增）/ remove（移除）",
+    )
+    ignore_parser.add_argument(
+        "patterns",
+        nargs="*",
+        help="目录路径或通配符模式，例如 ~/Documents/Codex 或 'session-export-*'",
+    )
+
+    prune_parser = subparsers.add_parser(
+        "prune",
+        help="物理清理数据库中已消失/被忽略的旧索引记录（is_present=0）并 VACUUM 回收磁盘体积（不碰真实文件）",
+        parents=[db_parent],
+    )
+    prune_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只统计待清理记录数，不实际修改数据库",
+    )
+
     args = parser.parse_args()
 
     if args.command == "index":
@@ -883,6 +1016,7 @@ def main():
             args.db,
             max_workers=args.workers,
             force=args.force,
+            retry_failed=args.retry_failed,
             llm_base_url=args.llm_base_url,
         )
     elif args.command == "tags":
@@ -900,6 +1034,10 @@ def main():
         run_refresh(args.db, llm_base_url=args.llm_base_url)
     elif args.command == "schedule-setup":
         run_schedule_setup(args.db)
+    elif args.command == "ignore":
+        run_ignore(args.action, args.patterns)
+    elif args.command == "prune":
+        run_prune(args.db, dry_run=args.dry_run)
     else:
         parser.print_help()
 

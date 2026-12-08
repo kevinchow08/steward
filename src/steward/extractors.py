@@ -473,6 +473,10 @@ def _extract_pdf(path):
 
     import pymupdf
 
+    # 个别外部工具导出的 PDF 内部交叉引用表（xref）有悬空对象，MuPDF 会自动容错恢复
+    # 不影响提取结果，但会在 C 层往 stderr 刷屏打警告，这里静默非致命提示。
+    pymupdf.TOOLS.mupdf_display_errors(False)
+
     doc = pymupdf.open(str(path))
     try:
         page_count = len(doc)

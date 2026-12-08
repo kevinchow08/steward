@@ -256,7 +256,12 @@ class DecoupledChunkAndEmbeddingIndexTests(unittest.TestCase):
             json_path = docs_dir / "conversations.json"
             json_path.write_text(json.dumps(json_records, ensure_ascii=False), encoding="utf-8")
 
-            stats = build_index(docs_dir, _DummyEmbedder(), db_path=db_path)
+            stats = build_index(
+                docs_dir,
+                _DummyEmbedder(),
+                db_path=db_path,
+                ignore_file=Path(tmpdir) / "ignore.txt",
+            )
             self.assertEqual(stats["indexed_files"], 2)
             self.assertGreater(stats["chunk_count"], stats["embedded_chunk_count"])
 

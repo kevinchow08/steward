@@ -1,8 +1,11 @@
 """遍历目录,产出待分类的文件列表,并识别代码项目根目录。"""
 
+import fnmatch
 import json
 import os
 from pathlib import Path
+
+from steward.paths import IGNORE_FILE_PATH
 
 
 # 只读这几个自描述文件，不递归进代码目录——cowork 分析代码项目时验证过，这是真正
@@ -52,21 +55,223 @@ PROJECT_MARKER_NAMES = {
     "Cargo.toml", "go.mod", "pom.xml", "build.gradle", "oh-package.json5",
 }
 
-# 依赖/构建产物目录：内部动辄成千上万个第三方文件，不是用户自己的内容，
-# 扫描时直接跳过，不列举内部文件（这是真实撞过的坑：cowork 分析代码目录时，
-# 递归列目录直接撞上了工具的 2000 条目录项上限，就是被这类目录撑爆的）。
+# 依赖/构建产物/系统缓存目录（大小写不敏感匹配）：内部动辄成千上万个第三方或机器运行文件，
+# 不是用户自己的文档内容，扫描时直接跳过不钻入（真实撞过的坑：Downloads 里的客户端导出 logs/
+# 目录一口气贡献了 2 万多段运行日志碎片）。
 DEPENDENCY_DIR_NAMES = {
     "node_modules", "venv", "dist", "build", "oh_modules",
     "__pycache__", "target", "Pods", "DerivedData",
+    "__MACOSX", "Cache", "Caches", "Logs", "coverage",
+    "vendor", "site-packages",
+}
+_IGNORED_DIR_NAMES_LOWER = {name.lower() for name in DEPENDENCY_DIR_NAMES}
+
+# macOS 应用包/图库包/工程容器目录后缀：在文件系统底层它们是目录，内部塞满几千个 .plist/.json，
+# 但对用户来说是单个整体包，绝不该钻进去逐文件建索引。
+MACOS_BUNDLE_SUFFIXES = (
+    ".app", ".framework", ".xcodeproj", ".xcworkspace",
+    ".photoslibrary", ".musiclibrary", ".vmwarevm", ".bundle", ".pkg", ".kext",
+)
+
+# 跨生态通用的依赖锁文件与系统缩略图垃圾，不包含个人知识内容。
+IGNORED_FILE_NAMES_LOWER = {
+    "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb",
+    "cargo.lock", "composer.lock", "poetry.lock", "gemfile.lock", "pipfile.lock",
+    "thumbs.db", "desktop.ini",
 }
 
+# 压缩混淆后的前端构建产物与 sourcemap，不是人类可读文档。
+IGNORED_FILE_SUFFIXES = (".min.js", ".min.css", ".map")
 
-def find_project_roots(root_dir):
+
+def _is_builtin_ignored_dir(dirname: str) -> bool:
+    """判断单个目录名是否命中跨用户通用的内置忽略规则（隐藏目录/缓存依赖/macOS 包容器）。"""
+    if dirname.startswith("."):
+        return True
+    low = dirname.lower()
+    if low in _IGNORED_DIR_NAMES_LOWER:
+        return True
+    return low.endswith(MACOS_BUNDLE_SUFFIXES)
+
+
+def _is_builtin_ignored_file(filename: str) -> bool:
+    """判断单个文件名是否命中跨用户通用的内置忽略规则（隐藏文件/锁文件/压缩构建产物）。"""
+    if filename.startswith("."):
+        return True
+    low = filename.lower()
+    if low in IGNORED_FILE_NAMES_LOWER:
+        return True
+    return low.endswith(IGNORED_FILE_SUFFIXES)
+
+
+def _parse_ignore_lines(lines):
+    """把忽略文件里的非空、非注释行整理成规则列表。"""
+    entries = []
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        entries.append(line)
+    return entries
+
+
+def list_ignore_entries(ignore_file=IGNORE_FILE_PATH):
+    """读取产品级全局忽略配置里的有效规则列表（保持原顺序）。"""
+    path = Path(ignore_file).expanduser()
+    if not path.is_file():
+        return []
+    return _parse_ignore_lines(path.read_text(encoding="utf-8", errors="ignore").splitlines())
+
+
+def _normalize_ignore_input(raw_pattern: str) -> str:
+    """规范化用户通过 CLI 传入的忽略规则：
+    - 如果像具体路径（~ 开头、/ 开头、或磁盘上确实存在的路径），统一解析为 ~/相对路径（在主目录内）
+      或绝对路径，避免不同终端工作目录下写相对路径失效；
+    - 否则视为名称或通配符模式（如 `Codex/`、`session-export-*`、`*-manifest.json`），原样保留。
+    """
+    text = raw_pattern.strip()
+    if not text:
+        raise ValueError("忽略规则不能为空")
+
+    has_glob = any(ch in text for ch in ("*", "?", "["))
+    if not has_glob and (text.startswith("~") or text.startswith("/") or Path(text).exists()):
+        resolved = Path(text).expanduser().resolve()
+        home = Path.home().resolve()
+        try:
+            rel_home = resolved.relative_to(home)
+            return f"~/{rel_home.as_posix()}"
+        except ValueError:
+            return str(resolved)
+    return text
+
+
+def add_ignore_entry(pattern: str, ignore_file=IGNORE_FILE_PATH):
+    """往全局忽略文件追加一条规则（去重），返回 (规范化后的规则, 是否新写入)。"""
+    normalized = _normalize_ignore_input(pattern)
+    path = Path(ignore_file).expanduser()
+    existing = list_ignore_entries(path)
+    if normalized in existing:
+        return normalized, False
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        header = (
+            "# Steward 全局忽略规则（一行一条，# 开头为注释）\n"
+            "# 支持绝对/主目录路径（如 ~/Documents/Codex）、目录名（如 claude-suspended2/）或通配符（如 session-export-*）\n"
+        )
+        path.write_text(header + normalized + "\n", encoding="utf-8")
+    else:
+        content = path.read_text(encoding="utf-8", errors="ignore")
+        prefix = "" if (not content or content.endswith("\n")) else "\n"
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(prefix + normalized + "\n")
+    return normalized, True
+
+
+def remove_ignore_entry(pattern: str, ignore_file=IGNORE_FILE_PATH):
+    """从全局忽略文件移除匹配的规则（兼容传原串或规范化路径），返回移除条数。"""
+    path = Path(ignore_file).expanduser()
+    if not path.is_file():
+        return 0
+
+    candidates = {pattern.strip()}
+    try:
+        candidates.add(_normalize_ignore_input(pattern))
+    except ValueError:
+        pass
+
+    original_lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    kept_lines = []
+    removed = 0
+    for line in original_lines:
+        if line.strip() in candidates:
+            removed += 1
+        else:
+            kept_lines.append(line)
+
+    if removed:
+        text = "\n".join(kept_lines)
+        if text:
+            text += "\n"
+        path.write_text(text, encoding="utf-8")
+    return removed
+
+
+def load_ignore_rules(root_dir=None, ignore_file=IGNORE_FILE_PATH):
+    """加载生效的忽略规则：全局 ignore.txt + 可选的被扫描目录根下 .stewardignore。"""
+    raw_entries = list(list_ignore_entries(ignore_file))
+    if root_dir is not None:
+        local_ignore = Path(root_dir).expanduser().resolve() / ".stewardignore"
+        if local_ignore.is_file():
+            raw_entries.extend(
+                _parse_ignore_lines(local_ignore.read_text(encoding="utf-8", errors="ignore").splitlines())
+            )
+
+    compiled = []
+    for entry in raw_entries:
+        dir_only = entry.endswith("/")
+        body = entry.rstrip("/")
+        if not body:
+            continue
+        if body.startswith("~") or body.startswith("/"):
+            abs_str = str(Path(body).expanduser().resolve())
+            compiled.append(("abs", abs_str.lower(), dir_only))
+        elif "/" in body:
+            compiled.append(("rel", body.lower(), dir_only))
+        else:
+            compiled.append(("name", body.lower(), dir_only))
+    return compiled
+
+
+def is_path_ignored(path: Path, is_dir: bool, ignore_rules, root_resolved: Path = None) -> bool:
+    """判断给定路径是否命中用户配置的忽略规则。"""
+    if not ignore_rules:
+        return False
+
+    resolved = path.resolve()
+    res_lower = resolved.as_posix().lower()
+    name_lower = resolved.name.lower()
+
+    rel_to_root = None
+    if root_resolved is not None:
+        try:
+            rel_to_root = resolved.relative_to(root_resolved).as_posix().lower()
+        except ValueError:
+            rel_to_root = None
+
+    rel_to_home = None
+    try:
+        rel_to_home = resolved.relative_to(Path.home().resolve()).as_posix().lower()
+    except ValueError:
+        rel_to_home = None
+
+    for kind, pattern, dir_only in ignore_rules:
+        if dir_only and not is_dir:
+            continue
+        if kind == "abs":
+            if res_lower == pattern or res_lower.startswith(pattern + "/"):
+                return True
+        elif kind == "rel":
+            for rel in (rel_to_root, rel_to_home):
+                if rel and (
+                    rel == pattern
+                    or rel.startswith(pattern + "/")
+                    or fnmatch.fnmatchcase(rel, pattern)
+                ):
+                    return True
+        else:
+            if fnmatch.fnmatchcase(name_lower, pattern):
+                return True
+    return False
+
+
+def find_project_roots(root_dir, ignore_file=IGNORE_FILE_PATH):
     """从上往下找代码项目根目录：一层目录里出现了项目标记文件，就判定为项目根，
     不再往它内部递归找"更深一层的项目"（比如一个 git 仓库里的子模块，不单独当新项目）。
-    没有标记的目录，继续往子目录找，直到找到标记或者走到依赖目录/隐藏目录为止。
+    没有标记的目录，继续往子目录找，直到找到标记或者走到依赖/忽略目录为止。
     """
     root = Path(root_dir).expanduser().resolve()
+    ignore_rules = load_ignore_rules(root, ignore_file=ignore_file)
     project_roots = []
 
     def _walk(current: Path):
@@ -83,44 +288,46 @@ def find_project_roots(root_dir):
         for entry in entries:
             if not entry.is_dir(follow_symlinks=False):
                 continue
-            if entry.name.startswith(".") or entry.name in DEPENDENCY_DIR_NAMES:
+            if _is_builtin_ignored_dir(entry.name):
                 continue
-            _walk(Path(entry.path))
+            child_path = Path(entry.path)
+            if is_path_ignored(child_path, True, ignore_rules, root_resolved=root):
+                continue
+            _walk(child_path)
 
     _walk(root)
     return project_roots
 
 
-def iter_files(root_dir, skip_dirs=None):
-    """skip_dirs：额外要跳过的目录（绝对路径的集合），用于把已经识别成"项目"的
+def iter_files(root_dir, skip_dirs=None, ignore_file=IGNORE_FILE_PATH):
+    """遍历 root_dir 下所有待处理文件，自动应用内置垃圾目录/文件过滤与全局忽略规则。
+
+    skip_dirs：额外要跳过的目录（绝对路径的集合），用于把已经识别成"项目"的
     子树排除在外——项目内部文件不再走逐文件文档分类这条路，改成整体归为一个项目。
     """
-    # Path(...) 把字符串路径包装成 pathlib 的路径对象
-    # .expanduser() 把 "~/Downloads" 这种带 ~ 的路径展开成真实的用户目录路径,比如 /Users/kevinchow/Downloads
     root = Path(root_dir).expanduser()
+    root_resolved = root.resolve()
     skip_dirs = {Path(p).resolve() for p in (skip_dirs or [])}
+    ignore_rules = load_ignore_rules(root_resolved, ignore_file=ignore_file)
 
-    # os.walk 会自顶向下遍历目录树,每进入一层目录就产出一个三元组:
-    # dirpath  —— 当前所在的目录路径
-    # dirnames —— 当前目录下的子目录名列表(还没进去)
-    # filenames —— 当前目录下的文件名列表
     for dirpath, dirnames, filenames in os.walk(root):
-        # 这是 os.walk 的一个常见用法:对 dirnames 做"原地修改"(用 [:] 赋值,而不是 dirnames = ...)
-        # os.walk 在产出下一层之前会读取 dirnames 的当前内容来决定往哪些子目录递归,
-        # 所以在这里把隐藏目录名过滤掉,os.walk 后面就不会再往 .git、.Trash 这些目录里钻了
-        # 如果写成 dirnames = [...](重新绑定成一个新列表),os.walk 拿到的还是旧的引用,过滤就不生效
-        dirnames[:] = [
-            d for d in dirnames
-            if not d.startswith(".")
-            and d not in DEPENDENCY_DIR_NAMES
-            and (Path(dirpath) / d).resolve() not in skip_dirs
-        ]
+        # 对 dirnames 做原地修改（dirnames[:] = ...），os.walk 就不会往被跳过的目录里钻。
+        kept_dirs = []
+        for d in dirnames:
+            if _is_builtin_ignored_dir(d):
+                continue
+            child = Path(dirpath) / d
+            if child.resolve() in skip_dirs:
+                continue
+            if is_path_ignored(child, True, ignore_rules, root_resolved=root_resolved):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
 
         for filename in filenames:
-            # 跳过隐藏文件,比如 .DS_Store
-            # 注意:"." 前缀判断隐藏是 macOS/Unix 的命名约定,不是文件系统属性;
-            # Windows 的隐藏文件靠元数据里的 Hidden 属性位,跟文件名无关,这里的判断搬到 Windows 上会失效。
-            # 现阶段只跑 macOS,先不处理,真要兼容 Windows 时再加 os.stat().st_file_attributes 判断分支。
-            if filename.startswith("."):
+            if _is_builtin_ignored_file(filename):
                 continue
-            yield Path(dirpath) / filename
+            file_path = Path(dirpath) / filename
+            if is_path_ignored(file_path, False, ignore_rules, root_resolved=root_resolved):
+                continue
+            yield file_path

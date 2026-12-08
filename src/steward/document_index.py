@@ -413,6 +413,96 @@ class DocumentIndex:
             )
             return cursor.rowcount
 
+    def clear_document_content(self, document_id):
+        """清空单个文档的正文提取、切片、FTS 关键词和向量，保留 documents 与 document_metadata 登记。
+
+        用途：当某份超大机器产物（如 30MB 打包 .js 或 12MB manifest.json）此前已切块入库、
+        后来命中内置防御规则跳过正文切块时，用这个方法把历史残余的数千段碎片与向量清理干净，
+        同时保留它在 documents 表里的存在状态（按文件名仍可搜索）。
+        """
+        with self.connection:
+            old_chunk_ids = [
+                row["id"] for row in self.connection.execute(
+                    """
+                    SELECT c.id AS id FROM chunks c
+                    JOIN extractions x ON x.id = c.extraction_id
+                    WHERE x.document_id = ?
+                    """,
+                    (document_id,),
+                )
+            ]
+            if old_chunk_ids:
+                self.connection.executemany(
+                    "DELETE FROM chunks_fts WHERE rowid = ?",
+                    [(cid,) for cid in old_chunk_ids],
+                )
+            self.connection.execute(
+                "DELETE FROM extractions WHERE document_id = ?",
+                (document_id,),
+            )
+            return len(old_chunk_ids)
+
+    def prune_absent_documents(self, dry_run=False):
+        """物理删除已标记为消失（is_present = 0）的数据库索引记录，并执行 VACUUM 回收磁盘空间。
+
+        不会触碰磁盘上的任何真实文件，只清理数据库里的幽灵记录（例如文件已被删除、改名，
+        或被用户加入 ignore.txt 排除）。必须先手动清理不受外键级联管辖的 FTS5 虚拟表
+        （chunks_fts 与 document_tags_fts），再删除 documents 行触发其余子表级联删除。
+        """
+        size_before = self.db_path.stat().st_size if self.db_path.exists() else 0
+        absent_doc_ids = [
+            row["id"] for row in self.connection.execute(
+                "SELECT id FROM documents WHERE is_present = 0"
+            ).fetchall()
+        ]
+        absent_chunk_ids = [
+            row["id"] for row in self.connection.execute(
+                """
+                SELECT c.id AS id FROM chunks c
+                JOIN extractions x ON x.id = c.extraction_id
+                JOIN documents d ON d.id = x.document_id
+                WHERE d.is_present = 0
+                """
+            ).fetchall()
+        ]
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "removed_documents": len(absent_doc_ids),
+                "removed_chunks": len(absent_chunk_ids),
+                "size_before_bytes": size_before,
+                "size_after_bytes": size_before,
+            }
+
+        if absent_doc_ids:
+            with self.connection:
+                if absent_chunk_ids:
+                    self.connection.executemany(
+                        "DELETE FROM chunks_fts WHERE rowid = ?",
+                        [(cid,) for cid in absent_chunk_ids],
+                    )
+                self.connection.executemany(
+                    "DELETE FROM document_tags_fts WHERE rowid = ?",
+                    [(did,) for did in absent_doc_ids],
+                )
+                self.connection.execute("DELETE FROM documents WHERE is_present = 0")
+                # 清理不再被任何文档引用的孤立标签名
+                self.connection.execute(
+                    "DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM document_tags)"
+                )
+
+        # VACUUM 必须在事务块之外执行；即便 absent_doc_ids 为 0，也能回收此前清理大文件碎片释放出的空闲页。
+        self.connection.execute("VACUUM")
+        size_after = self.db_path.stat().st_size if self.db_path.exists() else 0
+        return {
+            "dry_run": False,
+            "removed_documents": len(absent_doc_ids),
+            "removed_chunks": len(absent_chunk_ids),
+            "size_before_bytes": size_before,
+            "size_after_bytes": size_after,
+        }
+
     def list_target_dirs(self):
         """返回这个数据库管理过的所有 target_dir（去重、按字符串排序），
         供 refresh 命令决定要对哪些目录做增量刷新，也供 schedule-setup

@@ -59,6 +59,7 @@ from steward.monitor import ResourceMonitor, find_process_by_name
 
 # Stage①：内容去空白后短于这个字符数，直接判 untagged，不调用 SLM
 MIN_CONTENT_LENGTH = 30
+SKIPPED_SHORT_REASONING = "文本内容过短，跳过 SLM 打标签"
 
 # 并发调用 SLM 的线程数。这是推理引擎侧的配置，需要跟 llama-server 启动时的
 # -np（slot 数）匹配，不要跟下面的打标签逻辑耦合。
@@ -122,18 +123,38 @@ def _extract_snippet(text: str, file_path: str = "", max_len: int = 1500) -> str
     return clean[:max_len].strip()
 
 
-# 判断 reasoning 是不是正常收尾的完整句子，不是生成中途断掉的残句。真实撞过的坑：
-# response_format=json_schema 只保证 JSON 语法合法（字符串按时闭合），不保证字符串
-# 内容本身是完整的——真实语料里抓到过十几份文件的 reasoning 直接断在"文件标题明确
-# 提及"这种半句话上，JSON 依然合法解析成功，不会被"解析失败重试"这道校验发现，被
-# 当"成功"悄悄存进数据库。这些案例统一有一个特征：全部断在正要引用标题/内容里具体
-# 短语的地方，句子没写完、没有句末标点。用这个低成本、高准确的信号做兜底校验，
-# 判定不完整就当失败处理，交给上层重试（不是瞎猜的阈值，是从真实坏案例里反推出来的）。
+# 判断 reasoning 是不是正常收尾的完整句子，而不是生成中途断掉的残句。
+# 早期版本只看末尾有没有句号（。！？），但全量实测 1143 份文档时发现 Qwen3.5-2B 在 JSON 字符串里
+# 经常写出语法完全闭合的高质量陈述句却省掉末尾句号（一次性误杀了 42 份正常文档，如
+# "本文档详细阐述了在 Nest.js 项目中实现大文件分片上传的技术方案与代码实现步骤"）。
+# 因此改为特征识别：真正中途断掉的残句必然命中下面之一——
+#   1. 停在逗号/冒号/顿号/开括号/开引号等未闭合标点；
+#   2. 中文括号、书名号或双引号没有成对闭合；
+#   3. 停在"提及/包括/以及/关于/例如/的/和/与"这类悬空引出词上（正是当初撞过的真实断句模式）；
+#   4. 既没有句末标点、整体又过短（< 12 字）。
 _SENTENCE_END_CHARS = ("。", "！", "？", "」", "》", ".", "!", "?")
+_DANGLING_PUNCT_CHARS = ("，", ",", "、", "：", ":", "；", ";", "（", "(", "「", "《", "“", "-", "—", "/")
+_DANGLING_TAIL_WORDS = (
+    "提及", "提到", "包括", "包含", "涵盖", "涉及", "例如", "比如", "以及", "关于",
+    "如下", "其中", "用于", "通过", "针对", "基于", "并且", "或者",
+    "的", "和", "与", "为", "是", "在", "对", "将", "把", "从", "如", "及",
+)
 
 
 def _reasoning_looks_complete(reasoning: str) -> bool:
-    return reasoning.rstrip().endswith(_SENTENCE_END_CHARS)
+    s = reasoning.rstrip()
+    if not s:
+        return False
+    if s.endswith(_SENTENCE_END_CHARS):
+        return True
+    if s.endswith(_DANGLING_PUNCT_CHARS):
+        return False
+    for open_ch, close_ch in (("（", "）"), ("(", ")"), ("《", "》"), ("“", "”"), ("「", "」")):
+        if s.count(open_ch) > s.count(close_ch):
+            return False
+    if any(s.endswith(word) for word in _DANGLING_TAIL_WORDS):
+        return False
+    return len(s) >= 12
 
 
 def _tag_document(client: OpenAI, model_name: str, path: str, full_text: str) -> Optional[dict]:
@@ -344,6 +365,7 @@ def run_tagging_pipeline(
     max_workers: int = DEFAULT_MAX_WORKERS,
     min_content_length: int = MIN_CONTENT_LENGTH,
     force: bool = False,
+    retry_failed: bool = False,
 ) -> dict:
     """端到端打标签管线，见模块顶部的分阶段说明。
 
@@ -354,6 +376,11 @@ def run_tagging_pipeline(
     逻辑本身变了"（改了 prompt、换了 snippet 长度、换了模型）——这种情况
     即使内容一个字都没变，也需要重新打，增量判断天生看不出"代码变了"，
     只能靠人自己决定要不要传 force=True 强制全部重来。
+
+    retry_failed=True 时（仅在 force=False 时有意义）：在常规增量之外，
+    额外把历史 SLM 解析失败的文档（status='untagged' 且非"文本内容过短"）
+    和失败的代码项目捞出来重试，避免为了补打少数失败文档去全量 --force，
+    同时也避免默认增量/后台 refresh 对注定失败的异常文档陷入死循环重试。
     """
 
     from steward.document_vectors import get_all_document_vectors
@@ -400,56 +427,46 @@ def run_tagging_pipeline(
         WHERE d.is_present = 1 AND x.status = 'success' AND d.basic_type != 'project'
         """
     ).fetchone()[0]
-    if force:
-        rows = index.connection.execute(
-            """
-            SELECT d.id AS document_id, d.path AS path, x.full_text AS full_text
-            FROM documents d JOIN extractions x ON x.document_id = d.id
-            WHERE d.is_present = 1 AND x.status = 'success' AND d.basic_type != 'project'
-            """
-        ).fetchall()
-    else:
-        # LEFT JOIN tagging_results：没有打过标签的文档（tr.document_id IS NULL）
-        # 一定要处理；打过标签的，只有内容比标签新（x.created_at > tr.created_at，
-        # 也就是这份文档自打上标签之后又被重新提取过）才需要处理，否则跳过。
-        rows = index.connection.execute(
-            """
-            SELECT d.id AS document_id, d.path AS path, x.full_text AS full_text
-            FROM documents d
-            JOIN extractions x ON x.document_id = d.id
-            LEFT JOIN tagging_results tr ON tr.document_id = d.id
-            WHERE d.is_present = 1 AND x.status = 'success' AND d.basic_type != 'project'
-              AND (tr.document_id IS NULL OR x.created_at > tr.created_at)
-            """
-        ).fetchall()
+    def _fetch_candidates(is_project: bool):
+        type_cond = "d.basic_type = 'project'" if is_project else "d.basic_type != 'project'"
+        base_sql = (
+            "SELECT d.id AS document_id, d.path AS path, x.full_text AS full_text "
+            "FROM documents d "
+            "JOIN extractions x ON x.document_id = d.id "
+            "LEFT JOIN tagging_results tr ON tr.document_id = d.id "
+            f"WHERE d.is_present = 1 AND x.status = 'success' AND {type_cond}"
+        )
+        if force:
+            return index.connection.execute(base_sql).fetchall()
+
+        # 增量条件：没有打过标签，或内容自打标签后被重新提取过；
+        # 开启 retry_failed 时额外把历史 SLM 失败项并入（普通文档排除“内容过短”的永久跳过项）。
+        clauses = ["tr.document_id IS NULL", "x.created_at > tr.created_at"]
+        params = []
+        if retry_failed:
+            if is_project:
+                clauses.append("tr.status = 'untagged'")
+            else:
+                clauses.append("(tr.status = 'untagged' AND COALESCE(tr.reasoning, '') != ?)")
+                params.append(SKIPPED_SHORT_REASONING)
+        return index.connection.execute(f"{base_sql} AND ({' OR '.join(clauses)})", params).fetchall()
+
+    rows = _fetch_candidates(is_project=False)
     skipped_up_to_date = all_candidates_count - len(rows)
+    mode_desc = (
+        "force 模式开启，不跳过"
+        if force
+        else ("增量 + 失败重试" if retry_failed else "增量模式")
+    )
     print(
         f"[Step 1] 共 {all_candidates_count} 份文档，{skipped_up_to_date} 份已是最新跳过"
-        f"（{'force 模式开启，不跳过' if force else '未开 force'}），{len(rows)} 份进入处理。",
+        f"（{mode_desc}），{len(rows)} 份进入处理。",
         flush=True,
     )
 
     # Stage-project：代码项目单独打标签，数量天然很少（几个到几十个），逐个真实调用一次就够了。
-    # 增量判断跟上面文档那部分是同一套逻辑，一并处理。
-    if force:
-        project_rows = index.connection.execute(
-            """
-            SELECT d.id AS document_id, d.path AS path, x.full_text AS full_text
-            FROM documents d JOIN extractions x ON x.document_id = d.id
-            WHERE d.is_present = 1 AND x.status = 'success' AND d.basic_type = 'project'
-            """
-        ).fetchall()
-    else:
-        project_rows = index.connection.execute(
-            """
-            SELECT d.id AS document_id, d.path AS path, x.full_text AS full_text
-            FROM documents d
-            JOIN extractions x ON x.document_id = d.id
-            LEFT JOIN tagging_results tr ON tr.document_id = d.id
-            WHERE d.is_present = 1 AND x.status = 'success' AND d.basic_type = 'project'
-              AND (tr.document_id IS NULL OR x.created_at > tr.created_at)
-            """
-        ).fetchall()
+    # 增量判断跟上面文档那部分共用 _fetch_candidates。
+    project_rows = _fetch_candidates(is_project=True)
     project_tagged_count = 0
     project_failed_count = 0
     if project_rows:
@@ -540,7 +557,7 @@ def run_tagging_pipeline(
     # 内容过短 / SLM 解析失败的，统一判 untagged
     for doc_id in skipped_short:
         final_results[doc_id] = TaggingResult(
-            tags=[], confidence=0.0, status="untagged", reasoning="文本内容过短，跳过 SLM 打标签",
+            tags=[], confidence=0.0, status="untagged", reasoning=SKIPPED_SHORT_REASONING,
         )
     for doc_id in parse_failed:
         final_results[doc_id] = TaggingResult(

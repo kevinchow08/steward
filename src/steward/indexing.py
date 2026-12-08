@@ -1,9 +1,12 @@
 """串联扫描、分类、文本提取、分段、embedding 和 SQLite 持久化。"""
 
+import re
 import time
+from collections import defaultdict
 from pathlib import Path
 
 from steward import scan
+from steward.paths import IGNORE_FILE_PATH
 from steward.classifiers import rule_based
 from steward.chunking import chunk_tabular_text, chunk_text
 from steward.document_index import DEFAULT_DB_PATH, DocumentIndex
@@ -51,6 +54,37 @@ MAX_EMBED_CHUNKS_FORMAL = 2000
 MAX_EMBED_CHUNKS_RAW = 500
 RAW_LOG_EXTENSIONS = {".json", ".jsonl", ".log"}
 
+# 单文件超大机器产物的正文提取防御阈值：
+# 1. 零散源码文件（.js/.ts/.css/.py 等，排除 .json）超过 1 MB：人类手写的独立脚本极少超过 1 MB，
+#    真实撞过的坑是客户端导出工具生成的 31 个 5~33 MB 巨型 .js 数据包，一口气吃掉 9 万段碎片
+#    和 60 分钟向量化耗时；超过该阈值只登记元数据（按文件名仍可搜到），跳过切块与向量化。
+# 2. 运行日志（.log）或命名明显的机器清单 JSON（manifest / source-files / hashes / telemetry 等）
+#    超过 2 MB：同样只登记元数据、不做切块与向量化（保留普通聊天备份 conversations.json 的兜底能力）。
+MAX_CODE_EXTRACT_BYTES = 1 * 1024 * 1024
+MAX_MACHINE_DATA_EXTRACT_BYTES = 2 * 1024 * 1024
+_MACHINE_JSON_NAME_PATTERN = re.compile(
+    r"(?i)(?:manifest|source[-_]?files|hashes|lock|telemetry|trace|bundle)"
+)
+_NOISE_DIR_CHUNK_ALERT_THRESHOLD = 2000
+
+
+def _should_skip_oversized_content(file_path, size_bytes, basic_type):
+    """判断单个大文件是否属于不值得切块和算向量的机器生成产物，返回跳过原因字符串或 None。"""
+    path = Path(file_path)
+    suffix = path.suffix.lower()
+
+    if basic_type == "code" and suffix != ".json" and size_bytes > MAX_CODE_EXTRACT_BYTES:
+        return f"超大源码/打包产物（{size_bytes / (1024 * 1024):.1f}MB > 1MB）"
+
+    if suffix == ".log" and size_bytes > MAX_MACHINE_DATA_EXTRACT_BYTES:
+        return f"超大运行日志（{size_bytes / (1024 * 1024):.1f}MB > 2MB）"
+
+    if suffix in {".json", ".jsonl"} and size_bytes > MAX_MACHINE_DATA_EXTRACT_BYTES:
+        if _MACHINE_JSON_NAME_PATTERN.search(path.stem):
+            return f"超大机器清单 JSON（{size_bytes / (1024 * 1024):.1f}MB > 2MB）"
+
+    return None
+
 # extraction.text 本身（不是切出来的 chunk，是完整原始提取文本）超过这个字符数，
 # 落库前用 spread_sample_text() 压缩一份代表性摘要再存——管的是数据库体积，
 # 跟上面的 chunk 数量上限是两件独立的事：chunk 上限只影响送去 embedding 的
@@ -67,7 +101,14 @@ RAW_LOG_EXTENSIONS = {".json", ".jsonl", ".log"}
 STORED_TEXT_SAMPLE_THRESHOLD = 3_000_000
 
 
-def build_index(target_dir, embedder, db_path=DEFAULT_DB_PATH, force=False, reextract_suffixes=()):
+def build_index(
+    target_dir,
+    embedder,
+    db_path=DEFAULT_DB_PATH,
+    force=False,
+    reextract_suffixes=(),
+    ignore_file=IGNORE_FILE_PATH,
+):
     """为一个目录建立本地 document 内容索引，支持增量（内容没变的文件跳过重新
     处理）和多目录/多盘共享同一个数据库（见 document_index.py 的 DEFAULT_DB_PATH
     注释）。
@@ -117,12 +158,15 @@ def build_index(target_dir, embedder, db_path=DEFAULT_DB_PATH, force=False, reex
         "no_text_files": 0,
         "error_files": 0,
         "unsupported_files": 0,
+        "skipped_oversized_files": 0,
         "skipped_unchanged_files": 0,
         "chunk_count": 0,
         "embedded_chunk_count": 0,
         "project_count": 0,
         "removed_files": 0,
+        "top_noise_dirs": [],
     }
+    dir_chunk_counts = defaultdict(int)
 
     with DocumentIndex(db_path) as index:
         run_id = index.start_run(embedder.info, target_dir=str(target_path))
@@ -139,7 +183,7 @@ def build_index(target_dir, embedder, db_path=DEFAULT_DB_PATH, force=False, reex
         # 代码项目根目录（.git/package.json/pyproject.toml 等标记文件命中的目录）
         # 整体登记成一个"项目"单位，不再逐个源码文件走文档分类那条路——项目内部
         # 动辄成千上万个依赖/构建产物文件，拆开当文档处理既不现实也不准确。
-        project_roots = scan.find_project_roots(target_path)
+        project_roots = scan.find_project_roots(target_path, ignore_file=ignore_file)
         for project_root in project_roots:
             summary = scan.read_project_summary(project_root)
             document_id = index.upsert_document(project_root, "project", run_id=run_id)
@@ -148,7 +192,7 @@ def build_index(target_dir, embedder, db_path=DEFAULT_DB_PATH, force=False, reex
         if project_roots:
             print(f"  识别到 {len(project_roots)} 个代码项目，已整体登记，跳过其内部文件。", flush=True)
 
-        for file_path in scan.iter_files(target_path, skip_dirs=project_roots):
+        for file_path in scan.iter_files(target_path, skip_dirs=project_roots, ignore_file=ignore_file):
             stats["scanned_files"] += 1
 
             # 提取+分段+向量化几百个文件本身需要真实的几分钟，中途没有任何输出的话
@@ -176,6 +220,20 @@ def build_index(target_dir, embedder, db_path=DEFAULT_DB_PATH, force=False, reex
             # 但仍计入报告，避免把"没有处理"误认为"处理成功"。
             if Path(file_path).suffix.lower() not in SUPPORTED_EXTENSIONS:
                 stats["unsupported_files"] += 1
+                monitor.sample()
+                continue
+
+            oversized_reason = _should_skip_oversized_content(
+                file_path, file_stat.st_size, result["basic_type"]
+            )
+            if oversized_reason is not None:
+                stats["skipped_oversized_files"] += 1
+                if resolved_path in up_to_date:
+                    index.clear_document_content(document_id)
+                print(
+                    f"  [Info] 跳过正文切块 {file_path}：{oversized_reason}（已登记元数据，按文件名仍可搜）",
+                    flush=True,
+                )
                 monitor.sample()
                 continue
 
@@ -253,6 +311,7 @@ def build_index(target_dir, embedder, db_path=DEFAULT_DB_PATH, force=False, reex
             stats[f"{extraction.status}_files"] += 1
             stats["chunk_count"] += len(chunks)
             stats["embedded_chunk_count"] += len(chunks_to_embed)
+            dir_chunk_counts[str(Path(resolved_path).parent)] += len(chunks)
             monitor.sample()
 
         # 幽灵条目清理：target_path 这棵子树下、这次运行没有扫到的旧记录（文件被
@@ -263,6 +322,11 @@ def build_index(target_dir, embedder, db_path=DEFAULT_DB_PATH, force=False, reex
         # DocumentIndex.mark_missing_as_absent() 的注释。
         removed = index.mark_missing_as_absent(str(target_path), run_id)
         stats["removed_files"] = removed
+        stats["top_noise_dirs"] = [
+            {"dir": d, "chunks": cnt}
+            for d, cnt in sorted(dir_chunk_counts.items(), key=lambda x: x[1], reverse=True)
+            if cnt >= _NOISE_DIR_CHUNK_ALERT_THRESHOLD
+        ][:5]
 
         stats["elapsed_seconds"] = time.monotonic() - started_at
         stats.update(monitor.stop())
